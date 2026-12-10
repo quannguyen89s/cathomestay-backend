@@ -6,6 +6,7 @@ on:
 
 env:
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
+  IMAGE: ghcr.io/quannguyen89s/cathomestay-backend
 
 jobs:
   build-and-test:
@@ -30,27 +31,68 @@ jobs:
       - name: Run tests
         run: npm test
 
-  deploy:
-    name: Deploy to VPS
+  # Build the image on GitHub's runner: the 1GB VPS runs out of memory doing npm ci + tsc.
+  build-image:
+    name: Build & Push Docker Image
     needs: build-and-test
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
     steps:
-      - name: Execute remote SSH commands to update and rebuild
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: true
+          tags: |
+            ${{ env.IMAGE }}:latest
+            ${{ env.IMAGE }}:${{ github.sha }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+  deploy:
+    name: Deploy to VPS
+    needs: build-image
+    runs-on: ubuntu-latest
+    permissions:
+      packages: read
+    steps:
+      - name: Pull image and restart container
         uses: appleboy/ssh-action@v1.2.0
+        env:
+          GHCR_USER: ${{ github.actor }}
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         with:
           host: ${{ secrets.VPS_HOST }}
           username: ${{ secrets.VPS_USER }}
           key: ${{ secrets.VPS_SSH_KEY }}
           port: ${{ secrets.VPS_PORT || 22 }}
+          command_timeout: 5m
+          envs: GHCR_USER,GHCR_TOKEN
           script: |
-            echo "🚀 Đang cập nhật code Backend..."
-            cd /var/www/cathomestay-backend
-            git pull origin main
+            set -e
+            # Keep the source checkout in sync (holds .env and serves as an emergency build context)
+            git -C /var/www/cathomestay-backend pull --ff-only origin main
 
-            echo "🐳 Rebuilding Backend Docker container..."
             cd /var/www
-            docker compose up -d --build backend
-
-            echo "🧹 Dọn dẹp images cũ không dùng..."
+            # GITHUB_TOKEN is only valid for this job; never leave it stored on the VPS
+            trap 'docker logout ghcr.io >/dev/null 2>&1' EXIT
+            echo "$GHCR_TOKEN" | docker login ghcr.io -u "$GHCR_USER" --password-stdin
+            docker compose pull backend
+            docker compose up -d --no-deps backend
             docker image prune -f
             echo "✅ Deploy Backend hoàn tất!"
