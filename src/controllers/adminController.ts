@@ -1,28 +1,39 @@
 import { Response } from "express";
+import mongoose from "mongoose";
 import User from "../models/User.js";
 import Homestay from "../models/Homestay.js";
 import Booking from "../models/Booking.js";
 import { AuthRequest } from "../middlewares/auth.js";
 import { createNotificationHelper } from "./notificationController.js";
 import {
-  calcHours,
-  calculatePriceWithRules,
-  calcExtraGuestFee,
-} from "../utils/pricingUtils.js";
+  isObjectId,
+  parseBookingInput,
+  computeBookingPrice,
+  parsePriceOverride,
+  assertNoConflict,
+  createBookingWithoutOverlap,
+} from "../services/bookingService.js";
+import { escapeRegex } from "../utils/escapeRegex.js";
 import { generateBookingExcel } from "../utils/excelExport.js";
 import {
   buildBookingDbQuery,
   filterBookingRows,
   sortBookingRows,
   paginateRows,
+  needsInMemoryFilter,
+  dbSort,
+  parsePaging,
   type BookingQueryOptions,
 } from "../services/bookingFilterService.js";
+import { handleError } from "../utils/response.js";
 
 /**
  * @types/express v5 widens req.params values to `string | string[]`.
  * This helper always returns a plain `string` so typed helpers like
  * buildBookingDbQuery (which expect `string`) remain type-safe.
  */
+const VALID_STATUSES = ["pending", "confirmed", "cancelled", "completed"];
+
 const paramId = (p: string | string[] | undefined): string =>
   Array.isArray(p) ? (p[0] ?? "") : (p ?? "");
 
@@ -64,8 +75,7 @@ export const getStats = async (
 
     res.json({ success: true, stats, bookingStats });
   } catch (error: unknown) {
-    const message = error instanceof Error ? error.message : "Lỗi server";
-    res.status(500).json({ success: false, message });
+    handleError(res, error);
   }
 };
 
@@ -79,8 +89,7 @@ export const getAllUsers = async (
     const users = await User.find().sort({ createdAt: -1 });
     res.json({ success: true, users });
   } catch (error: unknown) {
-    const message = error instanceof Error ? error.message : "Lỗi server";
-    res.status(500).json({ success: false, message });
+    handleError(res, error);
   }
 };
 
@@ -97,6 +106,11 @@ export const updateUserRole = async (
       return;
     }
 
+    if (req.params.id === req.user?._id.toString() && role !== "admin") {
+      res.status(400).json({ success: false, message: "Không thể tự hạ quyền admin của chính mình" });
+      return;
+    }
+
     const user = await User.findByIdAndUpdate(
       req.params.id,
       { role },
@@ -110,8 +124,7 @@ export const updateUserRole = async (
 
     res.json({ success: true, message: "Cập nhật quyền thành công", user });
   } catch (error: unknown) {
-    const message = error instanceof Error ? error.message : "Lỗi server";
-    res.status(500).json({ success: false, message });
+    handleError(res, error);
   }
 };
 
@@ -122,6 +135,10 @@ export const deleteUser = async (
   res: Response,
 ): Promise<void> => {
   try {
+    if (req.params.id === req.user?._id.toString()) {
+      res.status(400).json({ success: false, message: "Không thể tự xóa tài khoản của chính mình" });
+      return;
+    }
     const user = await User.findByIdAndDelete(req.params.id);
     if (!user) {
       res.status(404).json({ success: false, message: "Không tìm thấy người dùng" });
@@ -129,8 +146,7 @@ export const deleteUser = async (
     }
     res.json({ success: true, message: "Xóa người dùng thành công" });
   } catch (error: unknown) {
-    const message = error instanceof Error ? error.message : "Lỗi server";
-    res.status(500).json({ success: false, message });
+    handleError(res, error);
   }
 };
 
@@ -155,11 +171,15 @@ export const getAllBookings = async (
     const filter: Record<string, unknown> = {};
 
     if (status && status !== "all") {
+      if (!VALID_STATUSES.includes(status)) {
+        res.status(400).json({ success: false, message: "Trạng thái không hợp lệ" });
+        return;
+      }
       filter.status = status;
     }
 
     if (search?.trim()) {
-      const regex = new RegExp(search.trim(), "i");
+      const regex = new RegExp(escapeRegex(search.trim().slice(0, 100)), "i");
       const [matchingHomestays, matchingUsers] = await Promise.all([
         Homestay.find({ title: regex }).select("_id").lean(),
         User.find({ $or: [{ name: regex }, { email: regex }] }).select("_id").lean(),
@@ -196,8 +216,7 @@ export const getAllBookings = async (
       },
     });
   } catch (error: unknown) {
-    const message = error instanceof Error ? error.message : "Lỗi server";
-    res.status(500).json({ success: false, message });
+    handleError(res, error);
   }
 };
 
@@ -209,11 +228,17 @@ export const updateBookingStatus = async (
 ): Promise<void> => {
   try {
     const { status } = req.body;
-    const validStatuses = ["pending", "confirmed", "cancelled", "completed"];
-
-    if (!validStatuses.includes(status)) {
+    if (!VALID_STATUSES.includes(status)) {
       res.status(400).json({ success: false, message: "Trạng thái không hợp lệ" });
       return;
+    }
+
+    if (status === "pending" || status === "confirmed") {
+      // Re-activating a cancelled booking must not overlap another booking
+      const current = await Booking.findById(req.params.id).select("homestayId checkIn checkOut");
+      if (current) {
+        await assertNoConflict(current.homestayId, current.checkIn, current.checkOut, current._id);
+      }
     }
 
     const booking = await Booking.findByIdAndUpdate(
@@ -221,8 +246,8 @@ export const updateBookingStatus = async (
       { status },
       { new: true },
     )
-      .populate("userId", "name email phone")
-      .populate("homestayId", "title location city images price");
+      .populate<{ userId: { _id: mongoose.Types.ObjectId } | null }>("userId", "name email phone")
+      .populate<{ homestayId: { title?: string } | null }>("homestayId", "title location city images price");
 
     if (!booking) {
       res.status(404).json({ success: false, message: "Không tìm thấy đặt phòng" });
@@ -230,9 +255,9 @@ export const updateBookingStatus = async (
     }
 
     // Trigger notification if linked to a user
-    const targetUserId = (booking.userId as any)?._id || booking.userId;
+    const targetUserId = booking.userId?._id;
     if (targetUserId) {
-      const homestayTitle = (booking.homestayId as any)?.title || "homestay";
+      const homestayTitle = booking.homestayId?.title || "homestay";
       if (status === "confirmed") {
         await createNotificationHelper({
           userId: targetUserId,
@@ -265,8 +290,7 @@ export const updateBookingStatus = async (
 
     res.json({ success: true, message: "Cập nhật trạng thái thành công", booking });
   } catch (error: unknown) {
-    const message = error instanceof Error ? error.message : "Lỗi server";
-    res.status(500).json({ success: false, message });
+    handleError(res, error);
   }
 };
 
@@ -292,8 +316,7 @@ export const getBookingById = async (
     }
     res.json({ success: true, booking });
   } catch (error: unknown) {
-    const message = error instanceof Error ? error.message : "Lỗi server";
-    res.status(500).json({ success: false, message });
+    handleError(res, error);
   }
 };
 
@@ -342,21 +365,29 @@ export const updateBooking = async (
       customerInfo?: { name?: string; phone?: string; email?: string };
     };
 
-    // Validate status if provided
-    const validStatuses = ["pending", "confirmed", "cancelled", "completed"];
-    if (status && !validStatuses.includes(status)) {
+    if (status && !VALID_STATUSES.includes(status)) {
       res.status(400).json({ success: false, message: "Trạng thái không hợp lệ" });
       return;
     }
 
-    // Resolve effective dates and guest count (fall back to stored values)
-    const checkInDate  = checkIn  ? new Date(checkIn)  : new Date(booking.checkIn);
-    const checkOutDate = checkOut ? new Date(checkOut) : new Date(booking.checkOut);
-    const guestCount   = guests != null ? Number(guests) : booking.guests;
+    const homestay = await Homestay.findById(booking.homestayId).select("pricing price maxGuests");
 
-    if (checkInDate >= checkOutDate) {
-      res.status(400).json({ success: false, message: "Thời gian trả phòng phải sau nhận phòng" });
-      return;
+    // Resolve effective dates and guest count (fall back to stored values)
+    const { checkInDate, checkOutDate, guestCount } = parseBookingInput(
+      checkIn ?? booking.checkIn,
+      checkOut ?? booking.checkOut,
+      guests ?? booking.guests,
+      homestay?.maxGuests ?? Number.MAX_SAFE_INTEGER,
+    );
+    const fp = parsePriceOverride(overridePrice);
+
+    // Moving dates, or re-activating a cancelled booking, must not overlap another booking
+    const effectiveStatus = status ?? booking.status;
+    if (
+      (checkIn || checkOut || status) &&
+      ["pending", "confirmed"].includes(effectiveStatus)
+    ) {
+      await assertNoConflict(booking.homestayId, checkInDate, checkOutDate, booking._id);
     }
 
     // Build the update patch
@@ -368,11 +399,8 @@ export const updateBooking = async (
     if (adminNote !== undefined) patch.adminNote = adminNote;
     if (status)               patch.status    = status;
 
-    // Customer-info snapshot. We deliberately use dot-notation field paths
-    // ($set: { "customerInfo.name": ..., ... }) so:
-    //   1. Only the keys actually sent are written — partial updates are safe.
-    //   2. The whole sub-document is never replaced, so legacy fields stay.
-    //   3. The User account is NEVER modified by this endpoint.
+    // Customer-info snapshot: dot-notation paths so only sent keys are written
+    // and the linked User account is never modified.
     if (customerInfo && typeof customerInfo === "object") {
       if (typeof customerInfo.name === "string") {
         patch["customerInfo.name"] = customerInfo.name.trim();
@@ -386,51 +414,23 @@ export const updateBooking = async (
     }
 
     // Re-price whenever dates, guests, or an explicit override are present.
-    // The frontend always sends finalPrice equal to the combo-selected price so
-    // the backend honours that value and never auto-switches the combo.
-    const needsRepricing =
-      checkIn != null ||
-      checkOut != null ||
-      guests != null ||
-      (overridePrice !== undefined && overridePrice !== null && overridePrice !== "");
-
-    if (needsRepricing) {
-      const homestay = await Homestay.findById(booking.homestayId).select(
-        "pricing price maxGuests",
-      );
-
-      const hours = calcHours(checkInDate, checkOutDate);
-      patch.hours = hours;
-
+    // The frontend sends finalPrice equal to the combo-selected price, so an
+    // override is honoured and the backend never auto-switches the combo.
+    if (checkIn != null || checkOut != null || guests != null || fp !== undefined) {
       if (homestay) {
-        let basePrice: number;
-        if (homestay.pricing && homestay.pricing.length > 0) {
-          const result = calculatePriceWithRules(checkInDate, hours, homestay.pricing, homestay.price);
-          basePrice = result ? result.basePrice : homestay.price;
-        } else {
-          const nights = Math.ceil(hours / 24) || 1;
-          basePrice = nights * homestay.price;
-        }
-
-        const extraGuestFee = calcExtraGuestFee(guestCount);
-
-        // If the frontend sent an explicit finalPrice (i.e. a combo was selected),
-        // trust it for originalPrice as well so the stored breakdown is consistent.
-        if (overridePrice !== undefined && overridePrice !== null && overridePrice !== "") {
-          const fp = Number(overridePrice);
-          // Original price = override minus extra-guest portion
-          patch.originalPrice = fp - extraGuestFee;
-          patch.extraGuestFee = extraGuestFee;
-          patch.finalPrice    = fp;
-          patch.totalPrice    = fp;
-        } else {
-          patch.originalPrice = basePrice;
-          patch.extraGuestFee = extraGuestFee;
-          patch.finalPrice    = basePrice + extraGuestFee;
-          patch.totalPrice    = basePrice + extraGuestFee;
-        }
-      } else if (overridePrice !== undefined && overridePrice !== null && overridePrice !== "") {
-        const fp = Number(overridePrice);
+        const { hours, extraGuestFee, originalPrice, basePrice } = computeBookingPrice(
+          homestay,
+          checkInDate,
+          checkOutDate,
+          guestCount,
+        );
+        const finalPrice = fp ?? originalPrice;
+        patch.hours         = hours;
+        patch.originalPrice = fp !== undefined ? Math.max(0, fp - extraGuestFee) : basePrice;
+        patch.extraGuestFee = extraGuestFee;
+        patch.finalPrice    = finalPrice;
+        patch.totalPrice    = finalPrice;
+      } else if (fp !== undefined) {
         patch.finalPrice = fp;
         patch.totalPrice = fp;
       }
@@ -447,9 +447,7 @@ export const updateBooking = async (
 
     res.json({ success: true, message: "Cập nhật đặt phòng thành công", booking: updated });
   } catch (error: unknown) {
-    const message = error instanceof Error ? error.message : "Lỗi server";
-    console.error("[updateBooking] error:", error);
-    res.status(500).json({ success: false, message });
+    handleError(res, error);
   }
 };
 
@@ -481,9 +479,7 @@ export const deleteBooking = async (
 
     res.json({ success: true, message: "Xóa đặt phòng thành công" });
   } catch (error: unknown) {
-    const message = error instanceof Error ? error.message : "Lỗi server";
-    console.error("[deleteBooking] error:", error);
-    res.status(500).json({ success: false, message });
+    handleError(res, error);
   }
 };
 
@@ -499,8 +495,7 @@ export const getAllHomestays = async (
       .sort({ createdAt: -1 });
     res.json({ success: true, homestays });
   } catch (error: unknown) {
-    const message = error instanceof Error ? error.message : "Lỗi server";
-    res.status(500).json({ success: false, message });
+    handleError(res, error);
   }
 };
 
@@ -528,6 +523,14 @@ export const createAdminBooking = async (
       res.status(400).json({ success: false, message: "Thiếu thông tin bắt buộc" });
       return;
     }
+    if (userId && !isObjectId(userId)) {
+      res.status(400).json({ success: false, message: "ID người dùng không hợp lệ" });
+      return;
+    }
+    if (!isObjectId(homestayId)) {
+      res.status(400).json({ success: false, message: "ID homestay không hợp lệ" });
+      return;
+    }
     if (!["pending", "confirmed", "cancelled"].includes(status)) {
       res.status(400).json({ success: false, message: "Trạng thái không hợp lệ" });
       return;
@@ -550,60 +553,26 @@ export const createAdminBooking = async (
       return;
     }
 
-    const checkInDate = new Date(checkIn);
-    const checkOutDate = new Date(checkOut);
+    const { checkInDate, checkOutDate, guestCount } = parseBookingInput(
+      checkIn,
+      checkOut,
+      guests,
+      homestay.maxGuests,
+    );
+    const fp = parsePriceOverride(overridePrice);
 
-    if (checkInDate >= checkOutDate) {
-      res.status(400).json({ success: false, message: "Thời gian trả phòng phải sau nhận phòng" });
-      return;
-    }
-
-    if (Number(guests) > homestay.maxGuests) {
-      res.status(400).json({
-        success: false,
-        message: `Homestay này chỉ chứa tối đa ${homestay.maxGuests} khách`,
-      });
-      return;
-    }
-
-    // Check for conflicting bookings
-    const conflicting = await Booking.findOne({
-      homestayId,
-      status: { $in: ["pending", "confirmed"] },
-      $or: [{ checkIn: { $lt: checkOutDate }, checkOut: { $gt: checkInDate } }],
-    });
-    if (conflicting) {
-      res.status(400).json({ success: false, message: "Homestay đã được đặt trong khoảng thời gian này" });
-      return;
-    }
-
-    // Resolve guest user — fallback to admin's own userId when not supplied
-    const guestUserId = userId || req.user?._id;
-
-    // Calculate price
-    const hours = calcHours(checkInDate, checkOutDate);
-    const guestCount = Number(guests);
-
-    let basePrice: number;
-    if (homestay.pricing && homestay.pricing.length > 0) {
-      const result = calculatePriceWithRules(checkInDate, hours, homestay.pricing, homestay.price);
-      basePrice = result ? result.basePrice : homestay.price;
-    } else {
-      const nights = Math.ceil(hours / 24) || 1;
-      basePrice = nights * homestay.price;
-    }
-
-    const extraGuestFee = calcExtraGuestFee(guestCount);
-    const originalPrice = basePrice + extraGuestFee;
-
+    const { hours, extraGuestFee, originalPrice } = computeBookingPrice(
+      homestay,
+      checkInDate,
+      checkOutDate,
+      guestCount,
+    );
     // Admin may override the final price
-    const finalPrice =
-      overridePrice !== undefined && overridePrice !== null && overridePrice !== ""
-        ? Number(overridePrice)
-        : originalPrice;
+    const finalPrice = fp ?? originalPrice;
 
-    const booking = await Booking.create({
-      userId: guestUserId,
+    const booking = await createBookingWithoutOverlap({
+      // Fallback to admin's own id when booking for a walk-in guest
+      userId: userId || req.user?._id,
       homestayId,
       checkIn: checkInDate,
       checkOut: checkOutDate,
@@ -628,8 +597,7 @@ export const createAdminBooking = async (
 
     res.status(201).json({ success: true, message: "Tạo đặt phòng thành công", booking: populated });
   } catch (error: unknown) {
-    const message = error instanceof Error ? error.message : "Lỗi server";
-    res.status(500).json({ success: false, message });
+    handleError(res, error);
   }
 };
 
@@ -643,6 +611,10 @@ export const getHomestayBookings = async (
     const opts = req.query as BookingQueryOptions;
 
     const homestayId = paramId(req.params.id);
+    if (!isObjectId(homestayId)) {
+      res.status(400).json({ success: false, message: "ID homestay không hợp lệ" });
+      return;
+    }
     const homestay = await Homestay.findById(homestayId).select("_id pricing");
     if (!homestay) {
       res.status(404).json({ success: false, message: "Không tìm thấy homestay" });
@@ -650,6 +622,29 @@ export const getHomestayBookings = async (
     }
 
     const dbQuery = buildBookingDbQuery(homestayId, opts);
+
+    // Fast path: no in-memory-only filters → sort + paginate in MongoDB
+    if (!needsInMemoryFilter(opts)) {
+      const { pageNum, limitNum } = parsePaging(opts.page, opts.limit);
+      const [bookings, total] = await Promise.all([
+        Booking.find(dbQuery)
+          .populate("userId", "name phone email role")
+          .populate("createdBy", "name email role")
+          .sort(dbSort(opts.sortBy, opts.order))
+          .skip((pageNum - 1) * limitNum)
+          .limit(limitNum),
+        Booking.countDocuments(dbQuery),
+      ]);
+      res.json({
+        success: true,
+        bookings,
+        pagination: { page: pageNum, limit: limitNum, total, pages: Math.ceil(total / limitNum) },
+      });
+      return;
+    }
+
+    // shortcut: name/phone/combo filters load every booking of this homestay into memory;
+    // move them into an aggregation ($lookup users) if a single homestay reaches tens of thousands of bookings.
     const docs = await Booking.find(dbQuery)
       .populate("userId", "name phone email role")
       .populate("createdBy", "name email role")
@@ -682,8 +677,7 @@ export const getHomestayBookings = async (
       },
     });
   } catch (error: unknown) {
-    const message = error instanceof Error ? error.message : "Lỗi server";
-    res.status(500).json({ success: false, message });
+    handleError(res, error);
   }
 };
 
@@ -766,9 +760,7 @@ export const getHomestayCalendarBookings = async (
 
     res.json({ success: true, bookings });
   } catch (error: unknown) {
-    const message = error instanceof Error ? error.message : "Lỗi server";
-    console.error("[getHomestayCalendarBookings] error:", error);
-    res.status(500).json({ success: false, message });
+    handleError(res, error);
   }
 };
 
@@ -826,7 +818,6 @@ export const exportHomestayBookings = async (
     res.setHeader("Content-Disposition", `attachment; filename="${filename}"`);
     res.send(excelBuffer);
   } catch (error: unknown) {
-    const message = error instanceof Error ? error.message : "Lỗi server";
-    res.status(500).json({ success: false, message });
+    handleError(res, error);
   }
 };

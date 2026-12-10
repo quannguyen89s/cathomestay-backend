@@ -1,5 +1,6 @@
 import nodemailer from "nodemailer";
 import { env } from "../config/env.js";
+import { ApiError } from "./ApiError.js";
 
 /**
  * Creates a nodemailer transporter using configuration from env.
@@ -20,20 +21,42 @@ const createTransporter = () => {
   });
 };
 
+const escapeHtml = (v: string): string =>
+  v.replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]!);
+
+export type OtpPurpose = "reset" | "verify";
+
+const OTP_TEXT: Record<OtpPurpose, { intro: string; subject: string }> = {
+  reset: {
+    intro: "Chúng tôi nhận được yêu cầu lấy lại mật khẩu cho tài khoản",
+    subject: "Mã xác thực lấy lại mật khẩu",
+  },
+  verify: {
+    intro: "Cảm ơn bạn đã đăng ký tài khoản",
+    subject: "Mã xác thực đăng ký tài khoản",
+  },
+};
+
 /**
- * Sends a password reset email containing a 6-digit OTP.
+ * Sends an email containing a 6-digit OTP (password reset or registration verification).
  */
-export const sendPasswordResetEmail = async (
+export const sendOtpEmail = async (
   email: string,
   otp: string,
   name: string,
+  purpose: OtpPurpose,
 ): Promise<{ success: boolean; simulated?: boolean }> => {
   const transporter = createTransporter();
 
-  // If no SMTP configured, print OTP to console for seamless dev/testing
+  const isProd = env.NODE_ENV === "production";
+
+  // If no SMTP configured, print OTP to console for seamless dev/testing (never in production logs)
   if (!transporter) {
+    if (isProd) {
+      throw new ApiError(503, "Dịch vụ email chưa được cấu hình");
+    }
     console.log("=================================================");
-    console.log(`[EMAIL SERVICE] 📧 PASSWORD RESET OTP FOR ${email}`);
+    console.log(`[EMAIL SERVICE] 📧 ${purpose.toUpperCase()} OTP FOR ${email}`);
     console.log(`[EMAIL SERVICE] 🔑 OTP CODE: ${otp}`);
     console.log(`[EMAIL SERVICE] ⏳ EXPIRES IN: 15 minutes`);
     console.log("=================================================");
@@ -68,9 +91,9 @@ export const sendPasswordResetEmail = async (
           <p>Hệ thống Đặt phòng & Quản lý Homestay</p>
         </div>
         <div class="content">
-          <div class="greeting">Xin chào ${name || "bạn"},</div>
+          <div class="greeting">Xin chào ${escapeHtml(name || "bạn")},</div>
           <div class="message">
-            Chúng tôi nhận được yêu cầu lấy lại mật khẩu cho tài khoản <strong>${email}</strong> của bạn trên hệ thống CathomeStay.
+            ${OTP_TEXT[purpose].intro} <strong>${escapeHtml(email)}</strong> của bạn trên hệ thống CathomeStay.
             <br>Vui lòng sử dụng mã xác thực dưới đây để tiếp tục:
           </div>
           <div class="otp-box">
@@ -93,13 +116,14 @@ export const sendPasswordResetEmail = async (
     await transporter.sendMail({
       from: env.EMAIL_FROM,
       to: email,
-      subject: `[CathomeStay] Mã xác thực lấy lại mật khẩu: ${otp}`,
+      subject: `[CathomeStay] ${OTP_TEXT[purpose].subject}: ${otp}`,
       html,
     });
     return { success: true };
   } catch (err) {
     console.error("[EMAIL SERVICE] Error sending email via SMTP:", err);
-    // Print OTP to console as fallback so users can continue during dev/testing
+    if (isProd) throw new ApiError(503, "Không gửi được email, vui lòng thử lại sau");
+    // Dev only: print OTP so the flow can be tested without SMTP
     console.log(`[EMAIL SERVICE FALLBACK] 🔑 OTP for ${email}: ${otp}`);
     return { success: true, simulated: true };
   }

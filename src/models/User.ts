@@ -9,6 +9,7 @@ export interface IUser extends Document {
   avatar?: string;
   phone?: string;
   googleId?: string;
+  isEmailVerified: boolean;
   resetPasswordOtp?: string;
   resetPasswordExpires?: Date;
   resetPasswordAttempts?: number;
@@ -59,6 +60,13 @@ const UserSchema = new Schema<IUser>(
       type: String,
       sparse: true,
     },
+    // Default true so accounts created before email verification existed are not locked out;
+    // register() explicitly sets false.
+    isEmailVerified: {
+      type: Boolean,
+      default: true,
+    },
+    // OTP fields are shared by password reset and email verification (one active code per user)
     resetPasswordOtp: {
       type: String,
       select: false,

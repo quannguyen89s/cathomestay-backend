@@ -1,6 +1,7 @@
 import { Request, Response } from "express";
 import PricingTemplate from "../models/PricingTemplate.js";
 import { AuthRequest } from "../middlewares/auth.js";
+import { handleError } from "../utils/response.js";
 
 // @desc   List all pricing templates
 // @route  GET /api/pricing-templates
@@ -9,8 +10,7 @@ export const listTemplates = async (_req: Request, res: Response): Promise<void>
     const templates = await PricingTemplate.find().sort({ order: 1, createdAt: 1 });
     res.json({ success: true, templates });
   } catch (error: unknown) {
-    const message = error instanceof Error ? error.message : "Lỗi server";
-    res.status(500).json({ success: false, message });
+    handleError(res, error);
   }
 };
 
@@ -50,8 +50,7 @@ export const createTemplate = async (req: AuthRequest, res: Response): Promise<v
 
     res.status(201).json({ success: true, template });
   } catch (error: unknown) {
-    const message = error instanceof Error ? error.message : "Lỗi server";
-    res.status(500).json({ success: false, message });
+    handleError(res, error);
   }
 };
 
@@ -80,8 +79,7 @@ export const updateTemplate = async (req: AuthRequest, res: Response): Promise<v
     await template.save();
     res.json({ success: true, template });
   } catch (error: unknown) {
-    const message = error instanceof Error ? error.message : "Lỗi server";
-    res.status(500).json({ success: false, message });
+    handleError(res, error);
   }
 };
 
@@ -102,7 +100,6 @@ export const deleteTemplate = async (req: AuthRequest, res: Response): Promise<v
     await template.deleteOne();
     res.json({ success: true, message: "Đã xóa template" });
   } catch (error: unknown) {
-    const message = error instanceof Error ? error.message : "Lỗi server";
-    res.status(500).json({ success: false, message });
+    handleError(res, error);
   }
 };

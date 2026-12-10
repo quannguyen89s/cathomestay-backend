@@ -7,8 +7,8 @@ import { fileURLToPath } from "url";
 import fs from "fs";
 
 import { env } from "./config/env.js";
+import { handleError } from "./utils/response.js";
 import { ApiError } from "./utils/ApiError.js";
-import { sendError } from "./utils/response.js";
 import { globalLimiter } from "./middlewares/rateLimiter.js";
 
 import authRoutes from "./routes/auth.js";
@@ -31,6 +31,9 @@ const app = express();
 
 // ── Security Headers & Protections ────────────────────────────────────────────
 app.disable("x-powered-by");
+// Behind nginx/Cloudflare the client IP is in X-Forwarded-For; without this every
+// user shares the proxy's IP and the rate limiters block everyone at once.
+app.set("trust proxy", env.TRUST_PROXY);
 app.use(
   helmet({
     crossOriginResourcePolicy: { policy: "cross-origin" }, // Allows static images to be served across origins
@@ -80,7 +83,7 @@ app.use(
         callback(null, true);
       } else {
         console.warn(`[CORS] Blocked origin: ${origin}`);
-        callback(new Error(`CORS: origin ${origin} not allowed`));
+        callback(ApiError.forbidden(`CORS: origin ${origin} not allowed`));
       }
     },
     credentials: true,
@@ -90,8 +93,8 @@ app.use(
 );
 
 // ── Body parsing ──────────────────────────────────────────────────────────────
-app.use(express.json({ limit: "10mb" }));
-app.use(express.urlencoded({ extended: true, limit: "10mb" }));
+app.use(express.json({ limit: "100kb" }));
+app.use(express.urlencoded({ extended: true, limit: "100kb" }));
 
 // ── Static files ──────────────────────────────────────────────────────────────
 app.use("/uploads", express.static(path.join(__dirname, "../uploads")));
@@ -119,18 +122,11 @@ app.use((req, res) => {
 app.use(
   (
     err: unknown,
-    req: express.Request,
+    _req: express.Request,
     res: express.Response,
-    _next: express.NextFunction,
+    _next: express.NextFunction, // eslint-disable-line @typescript-eslint/no-unused-vars -- Express needs 4 args to treat this as an error handler
   ) => {
-    if (err instanceof ApiError) {
-      sendError(res, err.message, err.statusCode);
-      return;
-    }
-    const message =
-      err instanceof Error ? err.message : "Lỗi server không xác định";
-    console.error(`[ERROR] ${req.method} ${req.originalUrl}:`, err);
-    sendError(res, message, 500);
+    handleError(res, err);
   },
 );
 

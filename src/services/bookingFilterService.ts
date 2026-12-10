@@ -127,14 +127,34 @@ export const sortBookingRows = (
   });
 };
 
+/** True when the query needs filters that can only run in memory (customer name/phone, combo type). */
+export const needsInMemoryFilter = (opts: BookingQueryOptions): boolean =>
+  Boolean(opts.customerName || opts.phone || opts.comboType);
+
+/** Mongo sort object equivalent to sortBookingRows */
+export const dbSort = (
+  sortBy: string | undefined,
+  order: string | undefined,
+): Record<string, 1 | -1> => ({
+  [SORT_FIELD_MAP[String(sortBy)] ?? "createdAt"]: String(order).toLowerCase() === "asc" ? 1 : -1,
+});
+
+/** Parse page/limit query params (limit capped at 100) */
+export const parsePaging = (
+  page: string | number | undefined,
+  limit: string | number | undefined,
+): { pageNum: number; limitNum: number } => ({
+  pageNum: Math.max(1, Math.floor(Number(page)) || 1),
+  limitNum: Math.min(100, Math.max(1, Math.floor(Number(limit)) || 10)),
+});
+
 /** Paginate an in-memory array */
 export const paginateRows = <T>(
   rows: T[],
   page: string | number | undefined,
   limit: string | number | undefined,
 ): { paged: T[]; total: number; pageNum: number; limitNum: number } => {
-  const pageNum = Math.max(1, Number(page) || 1);
-  const limitNum = Math.max(1, Number(limit) || 10);
+  const { pageNum, limitNum } = parsePaging(page, limit);
   const total = rows.length;
   const start = (pageNum - 1) * limitNum;
   return { paged: rows.slice(start, start + limitNum), total, pageNum, limitNum };

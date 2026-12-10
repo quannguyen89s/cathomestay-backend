@@ -2,15 +2,83 @@ import { Request, Response } from "express";
 import crypto from "crypto";
 import jwt from "jsonwebtoken";
 import { OAuth2Client } from "google-auth-library";
-import User from "../models/User.js";
+import User, { IUser } from "../models/User.js";
 import { AuthRequest } from "../middlewares/auth.js";
 import { env } from "../config/env.js";
-import { sendPasswordResetEmail } from "../utils/emailService.js";
+import { sendOtpEmail } from "../utils/emailService.js";
+import { handleError } from "../utils/response.js";
+
+const googleClient = new OAuth2Client();
 
 const generateToken = (id: string, role: string): string => {
   return jwt.sign({ id, role }, env.JWT_SECRET, {
     expiresIn: env.JWT_EXPIRE,
   } as jwt.SignOptions);
+};
+
+const OTP_TTL_MS = 15 * 60 * 1000;
+const MAX_OTP_ATTEMPTS = 5;
+
+/** Puts a fresh 6-digit OTP on the user (caller saves). */
+const issueOtp = (user: IUser): string => {
+  const otp = crypto.randomInt(100000, 1000000).toString();
+  user.resetPasswordOtp = otp;
+  user.resetPasswordExpires = new Date(Date.now() + OTP_TTL_MS);
+  user.resetPasswordAttempts = 0;
+  return otp;
+};
+
+const clearOtp = (user: IUser) => {
+  user.resetPasswordOtp = undefined;
+  user.resetPasswordExpires = undefined;
+  user.resetPasswordAttempts = 0;
+};
+
+/**
+ * Checks an OTP against the user (needs the +resetPassword* fields selected).
+ * Returns an error message, or null when correct. Counts failed attempts and burns the code after 5.
+ */
+const checkOtp = async (user: IUser, otp: unknown): Promise<string | null> => {
+  if (!user.resetPasswordExpires || user.resetPasswordExpires.getTime() < Date.now()) {
+    return "Mã xác thực đã hết hạn (chỉ có hiệu lực trong 15 phút). Vui lòng yêu cầu mã mới.";
+  }
+  const attempts = user.resetPasswordAttempts || 0;
+  if (attempts >= MAX_OTP_ATTEMPTS) {
+    clearOtp(user);
+    await user.save();
+    return "Bạn đã nhập sai mã xác thực quá 5 lần. Mã đã bị hủy vì lý do an toàn, vui lòng yêu cầu mã mới.";
+  }
+  if (!user.resetPasswordOtp || user.resetPasswordOtp !== String(otp).trim()) {
+    user.resetPasswordAttempts = attempts + 1;
+    await user.save();
+    const remaining = Math.max(0, MAX_OTP_ATTEMPTS - (attempts + 1));
+    return `Mã xác thực không chính xác. Bạn còn ${remaining} lần thử.`;
+  }
+  return null;
+};
+
+const publicUser = (user: IUser) => ({
+  _id: user._id,
+  name: user.name,
+  email: user.email,
+  role: user.role,
+  phone: user.phone || "",
+  avatar: user.avatar || "",
+});
+
+const normalizeEmail = (email: unknown) => String(email).toLowerCase().trim();
+
+/** Emails a verification OTP and answers with code EMAIL_NOT_VERIFIED so the client shows the OTP step. */
+const sendVerificationRequired = async (res: Response, user: IUser, status = 403): Promise<void> => {
+  const otp = issueOtp(user);
+  await user.save();
+  await sendOtpEmail(user.email, otp, user.name, "verify");
+  res.status(status).json({
+    success: status < 400, // register: 201 created; login: 403 blocked
+    code: "EMAIL_NOT_VERIFIED",
+    email: user.email,
+    message: "Mã xác thực đã được gửi tới email của bạn. Vui lòng nhập mã để hoàn tất.",
+  });
 };
 
 // @desc   Register user
@@ -24,31 +92,24 @@ export const register = async (req: Request, res: Response): Promise<void> => {
       return;
     }
 
-    const existingUser = await User.findOne({ email });
-    if (existingUser) {
+    const normalizedEmail = normalizeEmail(email);
+    const existing = await User.findOne({ email: normalizedEmail }).select("+password");
+    if (existing?.isEmailVerified) {
       res.status(400).json({ success: false, message: "Email đã được sử dụng" });
       return;
     }
 
-    const user = await User.create({ name, email, password, phone });
-    const token = generateToken(user._id.toString(), user.role);
+    // An unverified account is only a pending sign-up: restart it with the new details.
+    // Verifying needs this password too, so whoever registered last can't use the owner's code.
+    const user = existing ?? new User({ email: normalizedEmail, isEmailVerified: false });
+    user.name = name;
+    user.password = password;
+    user.phone = phone;
 
-    res.status(201).json({
-      success: true,
-      message: "Đăng ký thành công",
-      token,
-      user: {
-        _id: user._id,
-        name: user.name,
-        email: user.email,
-        role: user.role,
-        phone: user.phone,
-        avatar: user.avatar,
-      },
-    });
+    // 201: account created, but no token until the email is verified
+    await sendVerificationRequired(res, user, 201);
   } catch (error: unknown) {
-    const message = error instanceof Error ? error.message : "Lỗi server";
-    res.status(500).json({ success: false, message });
+    handleError(res, error);
   }
 };
 
@@ -63,7 +124,7 @@ export const login = async (req: Request, res: Response): Promise<void> => {
       return;
     }
 
-    const user = await User.findOne({ email }).select("+password");
+    const user = await User.findOne({ email: normalizeEmail(email) }).select("+password");
     if (!user) {
       res.status(401).json({ success: false, message: "Email hoặc mật khẩu không đúng" });
       return;
@@ -72,6 +133,12 @@ export const login = async (req: Request, res: Response): Promise<void> => {
     const isMatch = await user.comparePassword(password);
     if (!isMatch) {
       res.status(401).json({ success: false, message: "Email hoặc mật khẩu không đúng" });
+      return;
+    }
+
+    // Also acts as "resend code" for the OTP step: each call emails a fresh code
+    if (!user.isEmailVerified) {
+      await sendVerificationRequired(res, user);
       return;
     }
 
@@ -91,8 +158,7 @@ export const login = async (req: Request, res: Response): Promise<void> => {
       },
     });
   } catch (error: unknown) {
-    const message = error instanceof Error ? error.message : "Lỗi server";
-    res.status(500).json({ success: false, message });
+    handleError(res, error);
   }
 };
 
@@ -107,52 +173,25 @@ export const googleLogin = async (req: Request, res: Response): Promise<void> =>
       return;
     }
 
-    let payload: {
-      sub: string;
-      email?: string;
-      email_verified?: boolean | string;
-      name?: string;
-      picture?: string;
-    } | undefined;
-
-    // 1. Verify token using google-auth-library
-    if (env.GOOGLE_CLIENT_ID) {
-      try {
-        const client = new OAuth2Client(env.GOOGLE_CLIENT_ID);
-        const ticket = await client.verifyIdToken({
-          idToken: credential,
-          audience: env.GOOGLE_CLIENT_ID,
-        });
-        payload = ticket.getPayload() as typeof payload;
-      } catch (err) {
-        console.warn("[Google Auth] Library verification failed, attempting tokeninfo fallback:", err);
-      }
+    if (!env.GOOGLE_CLIENT_ID) {
+      res.status(500).json({ success: false, message: "Đăng nhập Google chưa được cấu hình" });
+      return;
     }
 
-    // 2. Fallback: verify via Google tokeninfo endpoint
-    if (!payload?.email) {
-      try {
-        const resp = await fetch(
-          `https://oauth2.googleapis.com/tokeninfo?id_token=${encodeURIComponent(credential)}`
-        );
-        if (resp.ok) {
-          const data = (await resp.json()) as Record<string, string>;
-          if (data.email) {
-            payload = {
-              sub: data.sub,
-              email: data.email,
-              email_verified: data.email_verified,
-              name: data.name,
-              picture: data.picture,
-            };
-          }
-        }
-      } catch (err) {
-        console.error("[Google Auth] Fallback verification error:", err);
-      }
+    // Only trust tokens issued for OUR client ID — a token minted for another app
+    // must never log anyone in here.
+    let payload;
+    try {
+      const ticket = await googleClient.verifyIdToken({
+        idToken: credential,
+        audience: env.GOOGLE_CLIENT_ID,
+      });
+      payload = ticket.getPayload();
+    } catch {
+      payload = undefined;
     }
 
-    if (!payload || !payload.email) {
+    if (!payload?.email || payload.email_verified !== true) {
       res.status(401).json({
         success: false,
         message: "Xác thực tài khoản Google không hợp lệ hoặc đã hết hạn",
@@ -172,6 +211,13 @@ export const googleLogin = async (req: Request, res: Response): Promise<void> =>
       let changed = false;
       if (!user.googleId) {
         user.googleId = googleId;
+        changed = true;
+      }
+      if (!user.isEmailVerified) {
+        // Google proved ownership. Drop the password from the unverified sign-up,
+        // otherwise whoever made it could still log in with it.
+        user.isEmailVerified = true;
+        user.password = undefined;
         changed = true;
       }
       if (!user.avatar && picture) {
@@ -208,8 +254,7 @@ export const googleLogin = async (req: Request, res: Response): Promise<void> =>
       },
     });
   } catch (error: unknown) {
-    const message = error instanceof Error ? error.message : "Lỗi server khi đăng nhập Google";
-    res.status(500).json({ success: false, message });
+    handleError(res, error);
   }
 };
 
@@ -224,8 +269,7 @@ export const getMe = async (req: AuthRequest, res: Response): Promise<void> => {
     }
     res.json({ success: true, user });
   } catch (error: unknown) {
-    const message = error instanceof Error ? error.message : "Lỗi server";
-    res.status(500).json({ success: false, message });
+    handleError(res, error);
   }
 };
 
@@ -241,8 +285,7 @@ export const updateProfile = async (req: AuthRequest, res: Response): Promise<vo
     );
     res.json({ success: true, message: "Cập nhật thành công", user });
   } catch (error: unknown) {
-    const message = error instanceof Error ? error.message : "Lỗi server";
-    res.status(500).json({ success: false, message });
+    handleError(res, error);
   }
 };
 
@@ -293,8 +336,7 @@ export const changePassword = async (req: AuthRequest, res: Response): Promise<v
       message: "Đổi mật khẩu thành công!",
     });
   } catch (error: unknown) {
-    const message = error instanceof Error ? error.message : "Lỗi server khi đổi mật khẩu";
-    res.status(500).json({ success: false, message });
+    handleError(res, error);
   }
 };
 
@@ -309,33 +351,23 @@ export const forgotPassword = async (req: Request, res: Response): Promise<void>
       return;
     }
 
-    const user = await User.findOne({ email: email.toLowerCase().trim() });
+    const genericMessage =
+      "Nếu email tồn tại trong hệ thống, mã xác thực đã được gửi. Vui lòng kiểm tra hộp thư (kể cả hòm thư Spam/Rác).";
+
+    const user = await User.findOne({ email: String(email).toLowerCase().trim() });
     if (!user) {
-      res.status(404).json({
-        success: false,
-        message: "Không tìm thấy tài khoản với email này",
-      });
+      // Same answer as success so the endpoint can't be used to discover registered emails
+      res.json({ success: true, message: genericMessage });
       return;
     }
 
-    // Generate cryptographically secure random 6-digit OTP
-    const otp = crypto.randomInt(100000, 1000000).toString();
-
-    user.resetPasswordOtp = otp;
-    user.resetPasswordExpires = new Date(Date.now() + 15 * 60 * 1000); // 15 minutes
-    user.resetPasswordAttempts = 0;
+    const otp = issueOtp(user);
     await user.save();
+    await sendOtpEmail(user.email, otp, user.name, "reset");
 
-    // Send email with OTP
-    await sendPasswordResetEmail(user.email, otp, user.name);
-
-    res.json({
-      success: true,
-      message: "Mã xác thực đã được gửi về email của bạn. Vui lòng kiểm tra hộp thư (kể cả hòm thư Spam/Rác).",
-    });
+    res.json({ success: true, message: genericMessage });
   } catch (error: unknown) {
-    const message = error instanceof Error ? error.message : "Lỗi server khi gửi mã xác thực";
-    res.status(500).json({ success: false, message });
+    handleError(res, error);
   }
 };
 
@@ -361,53 +393,25 @@ export const resetPassword = async (req: Request, res: Response): Promise<void> 
       return;
     }
 
-    const user = await User.findOne({ email: email.toLowerCase().trim() }).select(
+    const user = await User.findOne({ email: String(email).toLowerCase().trim() }).select(
       "+password +resetPasswordOtp +resetPasswordExpires +resetPasswordAttempts"
     );
 
     if (!user) {
-      res.status(404).json({ success: false, message: "Không tìm thấy tài khoản" });
+      res.status(400).json({ success: false, message: "Mã xác thực không hợp lệ hoặc đã hết hạn" });
       return;
     }
 
-    if (!user.resetPasswordExpires || user.resetPasswordExpires.getTime() < Date.now()) {
-      res.status(400).json({
-        success: false,
-        message: "Mã xác thực đã hết hạn (chỉ có hiệu lực trong 15 phút). Vui lòng yêu cầu mã mới.",
-      });
-      return;
-    }
-
-    // Check maximum failed attempts
-    const attempts = user.resetPasswordAttempts || 0;
-    if (attempts >= 5) {
-      user.resetPasswordOtp = undefined;
-      user.resetPasswordExpires = undefined;
-      user.resetPasswordAttempts = 0;
-      await user.save();
-      res.status(400).json({
-        success: false,
-        message: "Bạn đã nhập sai mã xác thực quá 5 lần. Mã đã bị hủy vì lý do an toàn, vui lòng yêu cầu mã mới.",
-      });
-      return;
-    }
-
-    if (!user.resetPasswordOtp || user.resetPasswordOtp !== otp.trim()) {
-      user.resetPasswordAttempts = attempts + 1;
-      await user.save();
-      const remaining = 5 - (attempts + 1);
-      res.status(400).json({
-        success: false,
-        message: `Mã xác thực không chính xác. Bạn còn ${remaining > 0 ? remaining : 0} lần thử.`,
-      });
+    const otpError = await checkOtp(user, otp);
+    if (otpError) {
+      res.status(400).json({ success: false, message: otpError });
       return;
     }
 
     // Set new password (pre-save hook will hash it)
     user.password = newPassword;
-    user.resetPasswordOtp = undefined;
-    user.resetPasswordExpires = undefined;
-    user.resetPasswordAttempts = 0;
+    user.isEmailVerified = true; // the OTP proved they own the mailbox
+    clearOtp(user);
     await user.save();
 
     res.json({
@@ -415,7 +419,46 @@ export const resetPassword = async (req: Request, res: Response): Promise<void> 
       message: "Đặt lại mật khẩu thành công! Bây giờ bạn có thể đăng nhập bằng mật khẩu mới.",
     });
   } catch (error: unknown) {
-    const message = error instanceof Error ? error.message : "Lỗi server khi đặt lại mật khẩu";
-    res.status(500).json({ success: false, message });
+    handleError(res, error);
+  }
+};
+
+// @desc   Verify email with the OTP sent at registration/login, then log in
+// @route  POST /api/auth/verify-email
+export const verifyEmail = async (req: Request, res: Response): Promise<void> => {
+  try {
+    const { email, password, otp } = req.body;
+    if (!email || !password || !otp) {
+      res.status(400).json({ success: false, message: "Vui lòng nhập mã xác thực" });
+      return;
+    }
+
+    const user = await User.findOne({ email: normalizeEmail(email) }).select(
+      "+password +resetPasswordOtp +resetPasswordExpires +resetPasswordAttempts"
+    );
+    // The password must match the pending sign-up (see register)
+    if (!user || user.isEmailVerified || !(await user.comparePassword(String(password)))) {
+      res.status(400).json({ success: false, message: "Mã xác thực không hợp lệ hoặc đã hết hạn" });
+      return;
+    }
+
+    const otpError = await checkOtp(user, otp);
+    if (otpError) {
+      res.status(400).json({ success: false, message: otpError });
+      return;
+    }
+
+    user.isEmailVerified = true;
+    clearOtp(user);
+    await user.save();
+
+    res.json({
+      success: true,
+      message: "Xác thực email thành công",
+      token: generateToken(user._id.toString(), user.role),
+      user: publicUser(user),
+    });
+  } catch (error: unknown) {
+    handleError(res, error);
   }
 };

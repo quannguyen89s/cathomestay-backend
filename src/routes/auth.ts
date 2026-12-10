@@ -5,6 +5,7 @@ import {
   googleLogin,
   forgotPassword,
   resetPassword,
+  verifyEmail,
   getMe,
   updateProfile,
   changePassword,
@@ -19,6 +20,7 @@ router.post("/login", authLimiter, login);
 router.post("/google", authLimiter, googleLogin);
 router.post("/forgot-password", otpLimiter, forgotPassword);
 router.post("/reset-password", otpLimiter, resetPassword);
+router.post("/verify-email", otpLimiter, verifyEmail);
 router.get("/me", protect, getMe);
 router.put("/profile", protect, updateProfile);
 router.put("/change-password", protect, changePassword);

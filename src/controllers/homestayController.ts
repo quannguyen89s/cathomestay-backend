@@ -3,9 +3,12 @@ import Homestay from "../models/Homestay.js";
 import type { IPricingTier } from "../models/Homestay.js";
 import Booking from "../models/Booking.js";
 import { AuthRequest } from "../middlewares/auth.js";
+import { isObjectId } from "../services/bookingService.js";
 import { uploadImage, deleteImage, getPublicIdFromUrl } from "../utils/cloudinary.js";
 import { validatePricingRules, sortTiers } from "../utils/pricingUtils.js";
 import fs from "fs";
+import { escapeRegex } from "../utils/escapeRegex.js";
+import { handleError } from "../utils/response.js";
 
 // @desc   Get all homestays with search & filter
 // @route  GET /api/homestays
@@ -24,11 +27,11 @@ export const getHomestays = async (req: Request, res: Response): Promise<void> =
 
     const query: Record<string, unknown> = { isAvailable: true };
 
-    if (search) {
-      query.$text = { $search: search as string };
+    if (typeof search === "string" && search.trim()) {
+      query.$text = { $search: search.slice(0, 100) };
     }
-    if (city) {
-      query.city = { $regex: city as string, $options: "i" };
+    if (typeof city === "string" && city.trim()) {
+      query.city = { $regex: escapeRegex(city.slice(0, 100)), $options: "i" };
     }
     if (minPrice || maxPrice) {
       query.price = {};
@@ -39,8 +42,8 @@ export const getHomestays = async (req: Request, res: Response): Promise<void> =
       query.maxGuests = { $gte: Number(guests) };
     }
 
-    const pageNum = parseInt(page as string);
-    const limitNum = parseInt(limit as string);
+    const pageNum = Math.max(1, parseInt(page as string) || 1);
+    const limitNum = Math.min(50, Math.max(1, parseInt(limit as string) || 9));
     const skip = (pageNum - 1) * limitNum;
 
     let sortObj: Record<string, 1 | -1> = { createdAt: -1 };
@@ -54,7 +57,7 @@ export const getHomestays = async (req: Request, res: Response): Promise<void> =
 
     const [homestays, total] = await Promise.all([
       Homestay.find(query)
-        .populate("createdBy", "name email")
+        .populate("createdBy", "name")
         .sort(sortObj)
         .skip(skip)
         .limit(limitNum),
@@ -72,8 +75,7 @@ export const getHomestays = async (req: Request, res: Response): Promise<void> =
       },
     });
   } catch (error: unknown) {
-    const message = error instanceof Error ? error.message : "Lỗi server";
-    res.status(500).json({ success: false, message });
+    handleError(res, error);
   }
 };
 
@@ -81,9 +83,13 @@ export const getHomestays = async (req: Request, res: Response): Promise<void> =
 // @route  GET /api/homestays/:id
 export const getHomestay = async (req: Request, res: Response): Promise<void> => {
   try {
+    if (!isObjectId(req.params.id)) {
+      res.status(400).json({ success: false, message: "ID homestay không hợp lệ" });
+      return;
+    }
     const homestay = await Homestay.findById(req.params.id).populate(
       "createdBy",
-      "name email"
+      "name"
     );
     if (!homestay) {
       res.status(404).json({ success: false, message: "Không tìm thấy homestay" });
@@ -91,8 +97,7 @@ export const getHomestay = async (req: Request, res: Response): Promise<void> =>
     }
     res.json({ success: true, homestay });
   } catch (error: unknown) {
-    const message = error instanceof Error ? error.message : "Lỗi server";
-    res.status(500).json({ success: false, message });
+    handleError(res, error);
   }
 };
 
@@ -156,8 +161,7 @@ export const createHomestay = async (req: AuthRequest, res: Response): Promise<v
 
     res.status(201).json({ success: true, message: "Tạo homestay thành công", homestay });
   } catch (error: unknown) {
-    const message = error instanceof Error ? error.message : "Lỗi server";
-    res.status(500).json({ success: false, message });
+    handleError(res, error);
   }
 };
 
@@ -165,13 +169,28 @@ export const createHomestay = async (req: AuthRequest, res: Response): Promise<v
 // @route  PUT /api/homestays/:id
 export const updateHomestay = async (req: AuthRequest, res: Response): Promise<void> => {
   try {
+    if (!isObjectId(req.params.id)) {
+      res.status(400).json({ success: false, message: "ID homestay không hợp lệ" });
+      return;
+    }
     const homestay = await Homestay.findById(req.params.id);
     if (!homestay) {
       res.status(404).json({ success: false, message: "Không tìm thấy homestay" });
       return;
     }
 
-    const updates = { ...req.body };
+    // Whitelist: never let the body overwrite createdBy, rating, reviewCount, images, …
+    const EDITABLE = [
+      "title", "description", "price", "pricing", "location", "city",
+      "amenities", "maxGuests", "bedrooms", "bathrooms", "isAvailable",
+    ];
+    const updates: Record<string, unknown> = {};
+    for (const key of EDITABLE) {
+      if (req.body[key] !== undefined) updates[key] = req.body[key];
+    }
+    if (updates.bedrooms) updates.bedrooms = Number(updates.bedrooms);
+    if (updates.bathrooms) updates.bathrooms = Number(updates.bathrooms);
+    if (typeof updates.isAvailable === "string") updates.isAvailable = updates.isAvailable === "true";
 
     if (updates.amenities && typeof updates.amenities === "string") {
       updates.amenities = JSON.parse(updates.amenities);
@@ -181,10 +200,10 @@ export const updateHomestay = async (req: AuthRequest, res: Response): Promise<v
 
     // Parse and validate pricing tiers if provided
     if (updates.pricing !== undefined) {
-      let parsedPricing: IPricingTier[] =
+      const parsedPricing: IPricingTier[] =
         typeof updates.pricing === "string"
           ? JSON.parse(updates.pricing)
-          : updates.pricing;
+          : (updates.pricing as IPricingTier[]);
       const err = validatePricingRules(parsedPricing);
       if (err) {
         res.status(400).json({ success: false, message: err });
@@ -215,8 +234,7 @@ export const updateHomestay = async (req: AuthRequest, res: Response): Promise<v
 
     res.json({ success: true, message: "Cập nhật homestay thành công", homestay: updated });
   } catch (error: unknown) {
-    const message = error instanceof Error ? error.message : "Lỗi server";
-    res.status(500).json({ success: false, message });
+    handleError(res, error);
   }
 };
 
@@ -224,6 +242,10 @@ export const updateHomestay = async (req: AuthRequest, res: Response): Promise<v
 // @route  DELETE /api/homestays/:id
 export const deleteHomestay = async (req: AuthRequest, res: Response): Promise<void> => {
   try {
+    if (!isObjectId(req.params.id)) {
+      res.status(400).json({ success: false, message: "ID homestay không hợp lệ" });
+      return;
+    }
     const homestay = await Homestay.findById(req.params.id);
     if (!homestay) {
       res.status(404).json({ success: false, message: "Không tìm thấy homestay" });
@@ -243,8 +265,7 @@ export const deleteHomestay = async (req: AuthRequest, res: Response): Promise<v
     await homestay.deleteOne();
     res.json({ success: true, message: "Xóa homestay thành công" });
   } catch (error: unknown) {
-    const message = error instanceof Error ? error.message : "Lỗi server";
-    res.status(500).json({ success: false, message });
+    handleError(res, error);
   }
 };
 
@@ -252,10 +273,19 @@ export const deleteHomestay = async (req: AuthRequest, res: Response): Promise<v
 // @route  DELETE /api/homestays/:id/images
 export const deleteHomestayImage = async (req: AuthRequest, res: Response): Promise<void> => {
   try {
+    if (!isObjectId(req.params.id)) {
+      res.status(400).json({ success: false, message: "ID homestay không hợp lệ" });
+      return;
+    }
     const { imageUrl } = req.body;
     const homestay = await Homestay.findById(req.params.id);
     if (!homestay) {
       res.status(404).json({ success: false, message: "Không tìm thấy homestay" });
+      return;
+    }
+
+    if (typeof imageUrl !== "string" || !homestay.images.includes(imageUrl)) {
+      res.status(400).json({ success: false, message: "Ảnh không thuộc homestay này" });
       return;
     }
 
@@ -267,8 +297,7 @@ export const deleteHomestayImage = async (req: AuthRequest, res: Response): Prom
 
     res.json({ success: true, message: "Xóa ảnh thành công", homestay });
   } catch (error: unknown) {
-    const message = error instanceof Error ? error.message : "Lỗi server";
-    res.status(500).json({ success: false, message });
+    handleError(res, error);
   }
 };
 
@@ -276,6 +305,10 @@ export const deleteHomestayImage = async (req: AuthRequest, res: Response): Prom
 // @route  GET /api/homestays/:id/booked-slots?date=YYYY-MM-DD
 export const getBookedSlots = async (req: Request, res: Response): Promise<void> => {
   try {
+    if (!isObjectId(req.params.id)) {
+      res.status(400).json({ success: false, message: "ID homestay không hợp lệ" });
+      return;
+    }
     const { date } = req.query;
 
     if (!date || typeof date !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(date)) {
@@ -307,7 +340,6 @@ export const getBookedSlots = async (req: Request, res: Response): Promise<void>
 
     res.json({ success: true, slots });
   } catch (error: unknown) {
-    const message = error instanceof Error ? error.message : "Lỗi server";
-    res.status(500).json({ success: false, message });
+    handleError(res, error);
   }
 };

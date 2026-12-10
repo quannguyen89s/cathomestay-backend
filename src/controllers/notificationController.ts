@@ -2,6 +2,7 @@ import { Response } from "express";
 import mongoose from "mongoose";
 import Notification, { NotificationType } from "../models/Notification.js";
 import { AuthRequest } from "../middlewares/auth.js";
+import { handleError } from "../utils/response.js";
 
 // Helper to create a notification from any controller/service
 export const createNotificationHelper = async (params: {
@@ -56,8 +57,7 @@ export const getNotifications = async (
       unreadCount,
     });
   } catch (error: unknown) {
-    const message = error instanceof Error ? error.message : "Lỗi server";
-    res.status(500).json({ success: false, message });
+    handleError(res, error);
   }
 };
 
@@ -84,8 +84,7 @@ export const markAsRead = async (
 
     res.json({ success: true, message: "Đã đánh dấu đã đọc", notification });
   } catch (error: unknown) {
-    const message = error instanceof Error ? error.message : "Lỗi server";
-    res.status(500).json({ success: false, message });
+    handleError(res, error);
   }
 };
 
@@ -102,8 +101,7 @@ export const markAllAsRead = async (
 
     res.json({ success: true, message: "Đã đánh dấu tất cả là đã đọc" });
   } catch (error: unknown) {
-    const message = error instanceof Error ? error.message : "Lỗi server";
-    res.status(500).json({ success: false, message });
+    handleError(res, error);
   }
 };
 
@@ -125,7 +123,6 @@ export const deleteNotification = async (
 
     res.json({ success: true, message: "Đã xóa thông báo" });
   } catch (error: unknown) {
-    const message = error instanceof Error ? error.message : "Lỗi server";
-    res.status(500).json({ success: false, message });
+    handleError(res, error);
   }
 };

@@ -4,6 +4,10 @@
  * never from process.env directly.
  */
 
+// Pricing rules (overnight/daynight start hours) and Excel export use local wall-clock time.
+// Always pin to Vietnam: hosts/containers often run UTC (or set TZ=UTC) and would shift every combo by 7h.
+process.env.TZ = "Asia/Ho_Chi_Minh";
+
 export const env = {
   NODE_ENV: process.env.NODE_ENV ?? "development",
   PORT: Number(process.env.PORT ?? 5000),
@@ -27,13 +31,17 @@ export const env = {
   EMAIL_PASS: process.env.EMAIL_PASS ?? "",
   EMAIL_FROM: process.env.EMAIL_FROM ?? "HomeStay Support <no-reply@homestay.vn>",
 
+  /** Number of reverse-proxy hops in front of the app (nginx/Cloudflare). 0 = exposed directly. */
+  TRUST_PROXY: Number(process.env.TRUST_PROXY ?? 1),
+
   ALLOWED_ORIGINS: (process.env.ALLOWED_ORIGINS ?? "http://localhost:5173")
     .split(",")
     .map((o) => o.trim()),
 } as const;
 
-if (env.NODE_ENV === "production" && (env.JWT_SECRET === "secret" || env.JWT_SECRET.length < 16)) {
+if (env.NODE_ENV === "production" && (env.JWT_SECRET === "secret" || env.JWT_SECRET.length < 32)) {
   console.error(
-    "⚠️ [SECURITY WARNING]: JWT_SECRET đang sử dụng giá trị mặc định hoặc quá ngắn trong môi trường production! Hãy cấu hình một chuỗi ngẫu nhiên mạnh (>= 32 ký tự) trong .env để bảo vệ token."
+    "[FATAL] JWT_SECRET đang dùng giá trị mặc định hoặc ngắn hơn 32 ký tự. Hãy cấu hình chuỗi ngẫu nhiên mạnh trong .env."
   );
+  process.exit(1);
 }

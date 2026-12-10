@@ -27,6 +27,9 @@ jobs:
       - name: Verify build
         run: npm run build
 
+      - name: Run tests
+        run: npm test
+
   deploy:
     name: Deploy to VPS
     needs: build-and-test

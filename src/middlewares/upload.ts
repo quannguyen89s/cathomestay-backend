@@ -1,6 +1,7 @@
 import multer from "multer";
 import path from "path";
 import { Request } from "express";
+import { ApiError } from "../utils/ApiError.js";
 
 const storage = multer.diskStorage({
   destination: (_req, _file, cb) => {
@@ -26,7 +27,7 @@ const fileFilter = (
   if (extname && mimetype) {
     cb(null, true);
   } else {
-    cb(new Error("Chỉ chấp nhận file ảnh (jpeg, jpg, png, webp)"));
+    cb(ApiError.badRequest("Chỉ chấp nhận file ảnh (jpeg, jpg, png, webp)"));
   }
 };
 

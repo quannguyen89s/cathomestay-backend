@@ -66,6 +66,30 @@ const safeStr = (value: unknown, fallback = "—"): string => {
   return s.length > 0 ? s : fallback;
 };
 
+/** Raw booking document: legacy records may miss any field; refs may or may not be populated. */
+interface RawBooking {
+  _id?: unknown;
+  userId?: unknown;
+  createdBy?: unknown;
+  customerInfo?: { name?: string; phone?: string };
+  checkIn?: unknown;
+  checkOut?: unknown;
+  hours?: unknown;
+  guests?: unknown;
+  finalPrice?: unknown;
+  totalPrice?: unknown;
+  originalPrice?: unknown;
+  extraGuestFee?: unknown;
+  status?: unknown;
+  adminNote?: unknown;
+  createdAt?: unknown;
+}
+
+type PopulatedPerson = { name?: string; phone?: string };
+
+const asPopulated = (ref: unknown): PopulatedPerson | null =>
+  ref && typeof ref === "object" ? (ref as PopulatedPerson) : null;
+
 /**
  * Derive a human-readable combo/pricing label for a booking by running the
  * same rule-matching logic used in the booking-table UI.
@@ -76,7 +100,7 @@ const safeStr = (value: unknown, fallback = "—"): string => {
  *   2. If no pricing rules exist (old homestay) → "Theo giờ"
  */
 const resolveComboLabel = (
-  booking: any,
+  booking: RawBooking,
   pricingRules: IPricingRule[],
 ): string => {
   const checkInDate = safeDate(booking.checkIn);
@@ -122,16 +146,10 @@ const resolveComboLabel = (
  * ready for XLSX — every field is a primitive (string | number), never
  * undefined, null, NaN, Infinity, or a nested object / Date.
  */
-const normalizeRow = (booking: any, pricingRules: IPricingRule[]): ExportBookingData => {
+const normalizeRow = (booking: RawBooking, pricingRules: IPricingRule[]): ExportBookingData => {
   // Populated sub-documents (may be plain objects after toJSON)
-  const userObj =
-    booking.userId && typeof booking.userId === "object"
-      ? booking.userId
-      : null;
-  const createdByObj =
-    booking.createdBy && typeof booking.createdBy === "object"
-      ? booking.createdBy
-      : null;
+  const userObj = asPopulated(booking.userId);
+  const createdByObj = asPopulated(booking.createdBy);
 
   // Dates
   const checkInDate = safeDate(booking.checkIn);
@@ -158,7 +176,7 @@ const normalizeRow = (booking: any, pricingRules: IPricingRule[]): ExportBooking
       : formatDateTimeVN(booking.checkIn);
 
   return {
-    "Booking ID": safeStr(booking._id?.toString(), "—"),
+    "Booking ID": safeStr(booking._id, "—"),
     "Khách hàng": safeStr(
       booking.customerInfo?.name || userObj?.name,
       "Khách ẩn danh",
@@ -229,7 +247,7 @@ const COL_WIDTHS = [
  *   derive the combo label exactly the same way the booking-table UI does.
  */
 export const generateBookingExcel = async (
-  bookings: any[],
+  bookings: RawBooking[],
   homestayTitle: string,
   pricingRules: IPricingRule[] = [],
 ): Promise<Buffer> => {
@@ -247,7 +265,7 @@ export const generateBookingExcel = async (
       // Ultimate fallback: return an all-placeholder row so one bad record
       // cannot abort the entire export.
       return {
-        "Booking ID": safeStr(b?._id?.toString(), "—"),
+        "Booking ID": safeStr(b?._id, "—"),
         "Khách hàng": "—",
         "Số điện thoại": "—",
         "Check-in": "—",

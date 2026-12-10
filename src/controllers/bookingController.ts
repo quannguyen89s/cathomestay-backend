@@ -2,8 +2,14 @@ import { Response } from "express";
 import Booking from "../models/Booking.js";
 import Homestay from "../models/Homestay.js";
 import { AuthRequest } from "../middlewares/auth.js";
-import { calcHours, calculatePriceWithRules, calcExtraGuestFee } from "../utils/pricingUtils.js";
+import {
+  isObjectId,
+  parseBookingInput,
+  computeBookingPrice,
+  createBookingWithoutOverlap,
+} from "../services/bookingService.js";
 import { createNotificationHelper } from "./notificationController.js";
+import { handleError } from "../utils/response.js";
 
 // @desc   Create booking
 // @route  POST /api/bookings
@@ -13,6 +19,11 @@ export const createBooking = async (req: AuthRequest, res: Response): Promise<vo
 
     if (!homestayId || !checkIn || !checkOut || !guests) {
       res.status(400).json({ success: false, message: "Vui lòng điền đầy đủ thông tin" });
+      return;
+    }
+
+    if (!isObjectId(homestayId)) {
+      res.status(400).json({ success: false, message: "ID homestay không hợp lệ" });
       return;
     }
 
@@ -27,59 +38,26 @@ export const createBooking = async (req: AuthRequest, res: Response): Promise<vo
       return;
     }
 
-    if (Number(guests) > homestay.maxGuests) {
-      res.status(400).json({
-        success: false,
-        message: `Homestay này chỉ chứa tối đa ${homestay.maxGuests} khách`,
-      });
-      return;
-    }
-
-    const checkInDate = new Date(checkIn);
-    const checkOutDate = new Date(checkOut);
-
-    if (checkInDate >= checkOutDate) {
-      res.status(400).json({ success: false, message: "Ngày trả phòng phải sau ngày nhận phòng" });
-      return;
-    }
+    const { checkInDate, checkOutDate, guestCount } = parseBookingInput(
+      checkIn,
+      checkOut,
+      guests,
+      homestay.maxGuests,
+    );
 
     if (checkInDate < new Date()) {
       res.status(400).json({ success: false, message: "Thời gian nhận phòng phải từ hiện tại trở đi" });
       return;
     }
 
-    // Check for conflicting bookings
-    const conflicting = await Booking.findOne({
-      homestayId,
-      status: { $in: ["pending", "confirmed"] },
-      $or: [
-        { checkIn: { $lt: checkOutDate }, checkOut: { $gt: checkInDate } },
-      ],
-    });
+    const { hours, extraGuestFee, originalPrice } = computeBookingPrice(
+      homestay,
+      checkInDate,
+      checkOutDate,
+      guestCount,
+    );
 
-    if (conflicting) {
-      res.status(400).json({ success: false, message: "Homestay đã được đặt trong khoảng thời gian này" });
-      return;
-    }
-
-    // ── Pricing ──────────────────────────────────────────────────────────────
-    const hours = calcHours(checkInDate, checkOutDate);
-    const guestCount = Number(guests);
-
-    let basePrice: number;
-    if (homestay.pricing && homestay.pricing.length > 0) {
-      const result = calculatePriceWithRules(checkInDate, hours, homestay.pricing, homestay.price);
-      basePrice = result ? result.basePrice : homestay.price;
-    } else {
-      const nights = Math.ceil(hours / 24) || 1;
-      basePrice = nights * homestay.price;
-    }
-
-    const extraGuestFee = calcExtraGuestFee(guestCount);
-    const originalPrice = basePrice + extraGuestFee;
-    // ────────────────────────────────────────────────────────────────────────
-
-    const booking = await Booking.create({
+    const booking = await createBookingWithoutOverlap({
       userId: req.user?._id,
       homestayId,
       checkIn: checkInDate,
@@ -90,7 +68,7 @@ export const createBooking = async (req: AuthRequest, res: Response): Promise<vo
       extraGuestFee,
       finalPrice: originalPrice,
       totalPrice: originalPrice,
-      note,
+      note: typeof note === "string" ? note.slice(0, 1000) : "",
     });
 
     const populated = await booking.populate([
@@ -102,7 +80,7 @@ export const createBooking = async (req: AuthRequest, res: Response): Promise<vo
     await createNotificationHelper({
       userId: req.user!._id,
       title: "Đặt phòng thành công",
-      message: `Bạn đã gửi yêu cầu đặt phòng "${homestay.title}". Đơn đặt phòng đang chờ xác nhận.`,
+      message: `Bạn đã gửi yêu cầu đặt phòng "${homestay.title}". Đơn đặt phòng đã được ghi nhận.`,
       type: "booking_success",
       link: "/dashboard",
       metadata: { bookingId: booking._id, homestayId: homestay._id },
@@ -114,8 +92,7 @@ export const createBooking = async (req: AuthRequest, res: Response): Promise<vo
       booking: populated,
     });
   } catch (error: unknown) {
-    const message = error instanceof Error ? error.message : "Lỗi server";
-    res.status(500).json({ success: false, message });
+    handleError(res, error);
   }
 };
 
@@ -129,8 +106,7 @@ export const getMyBookings = async (req: AuthRequest, res: Response): Promise<vo
 
     res.json({ success: true, bookings });
   } catch (error: unknown) {
-    const message = error instanceof Error ? error.message : "Lỗi server";
-    res.status(500).json({ success: false, message });
+    handleError(res, error);
   }
 };
 
@@ -138,6 +114,10 @@ export const getMyBookings = async (req: AuthRequest, res: Response): Promise<vo
 // @route  PUT /api/bookings/:id/cancel
 export const cancelBooking = async (req: AuthRequest, res: Response): Promise<void> => {
   try {
+    if (!isObjectId(req.params.id)) {
+      res.status(400).json({ success: false, message: "ID đặt phòng không hợp lệ" });
+      return;
+    }
     const booking = await Booking.findById(req.params.id);
     if (!booking) {
       res.status(404).json({ success: false, message: "Không tìm thấy đặt phòng" });
@@ -174,8 +154,7 @@ export const cancelBooking = async (req: AuthRequest, res: Response): Promise<vo
 
     res.json({ success: true, message: "Hủy đặt phòng thành công", booking });
   } catch (error: unknown) {
-    const message = error instanceof Error ? error.message : "Lỗi server";
-    res.status(500).json({ success: false, message });
+    handleError(res, error);
   }
 };
 
@@ -183,6 +162,10 @@ export const cancelBooking = async (req: AuthRequest, res: Response): Promise<vo
 // @route  GET /api/bookings/:id
 export const getBooking = async (req: AuthRequest, res: Response): Promise<void> => {
   try {
+    if (!isObjectId(req.params.id)) {
+      res.status(400).json({ success: false, message: "ID đặt phòng không hợp lệ" });
+      return;
+    }
     const booking = await Booking.findById(req.params.id)
       .populate("homestayId", "title location images price city")
       .populate("userId", "name email phone");
@@ -193,7 +176,7 @@ export const getBooking = async (req: AuthRequest, res: Response): Promise<void>
     }
 
     if (
-      booking.userId._id.toString() !== req.user?._id.toString() &&
+      booking.userId?._id?.toString() !== req.user?._id.toString() &&
       req.user?.role !== "admin"
     ) {
       res.status(403).json({ success: false, message: "Không có quyền truy cập" });
@@ -202,7 +185,6 @@ export const getBooking = async (req: AuthRequest, res: Response): Promise<void>
 
     res.json({ success: true, booking });
   } catch (error: unknown) {
-    const message = error instanceof Error ? error.message : "Lỗi server";
-    res.status(500).json({ success: false, message });
+    handleError(res, error);
   }
 };

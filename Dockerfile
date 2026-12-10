@@ -24,6 +24,9 @@ FROM node:22-alpine AS runner
 WORKDIR /app
 
 ENV NODE_ENV=production
+# Pricing rules (overnight/daynight start hours) and Excel times are in Vietnam local time
+ENV TZ=Asia/Ho_Chi_Minh
+RUN apk add --no-cache tzdata
 
 # Install only production dependencies
 COPY package*.json ./
