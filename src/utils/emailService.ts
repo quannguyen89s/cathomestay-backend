@@ -1,66 +1,8 @@
-import nodemailer, { type SendMailOptions } from "nodemailer";
 import { env } from "../config/env.js";
 import { ApiError } from "./ApiError.js";
 
-/**
- * Creates a nodemailer transporter using configuration from env.
- */
-const createTransporter = (port: number, secure: boolean) => {
-  return nodemailer.createTransport({
-    host: env.EMAIL_HOST,
-    port,
-    secure,
-    requireTLS: !secure,
-    dnsTimeout: 3000,
-    connectionTimeout: 6000,
-    greetingTimeout: 4000,
-    socketTimeout: 8000,
-    auth: {
-      user: env.EMAIL_USER,
-      pass: env.EMAIL_PASS,
-    },
-  });
-};
-
-const mailError = (err: unknown) => {
-  const { code, command, timeoutType, responseCode } = (err ?? {}) as {
-    code?: string; command?: string; timeoutType?: string; responseCode?: number;
-  };
-  return { code, command, timeoutType, responseCode };
-};
-
-async function withSmtp(run: (transport: ReturnType<typeof createTransporter>) => Promise<unknown>) {
-  const { EMAIL_HOST: host, EMAIL_PORT: port, EMAIL_SECURE: secure } = env;
-  try {
-    await run(createTransporter(port, secure));
-  } catch (err) {
-    // Only retry before a message could have been submitted. An idle socket
-    // timeout after DATA leaves delivery uncertain and must never be retried.
-    const info = mailError(err);
-    if (host.toLowerCase() !== "smtp.gmail.com" || ![587, 465].includes(port) ||
-        info.code !== "ETIMEDOUT" ||
-        !["CONNECT_TIMEOUT", "GREETING_TIMEOUT"].includes(info.timeoutType ?? "")) {
-      throw err;
-    }
-    const alternate = port === 587 ? 465 : 587;
-    console.warn("[EMAIL SERVICE] Gmail connection timed out", { port, alternate });
-    await run(createTransporter(alternate, alternate === 465));
-  }
-}
-
-/** Deployment check. Never log an SMTP response, recipient, or credentials. */
-export async function verifySmtp() {
-  if (!env.EMAIL_USER || !env.EMAIL_PASS) return "NOT_CONFIGURED";
-  try {
-    await withSmtp((transport) => transport.verify());
-    return "OK";
-  } catch (err) {
-    const { code, timeoutType } = mailError(err);
-    const reason = timeoutType || code || "";
-    return /^(CONNECT_TIMEOUT|GREETING_TIMEOUT|SOCKET_TIMEOUT|UPGRADE_TIMEOUT|EAUTH|ETLS|EDNS|ESOCKET|ECONNECTION|ETIMEDOUT)$/.test(reason)
-      ? reason : "FAILED";
-  }
-}
+const RESEND_ENDPOINT = "https://api.resend.com/emails";
+const DELIVERY_TIMEOUT_MS = 10_000;
 
 const escapeHtml = (v: string): string =>
   v.replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]!);
@@ -86,20 +28,13 @@ export const sendOtpEmail = async (
   otp: string,
   name: string,
   purpose: OtpPurpose,
-): Promise<{ success: boolean; simulated?: boolean }> => {
-  const isProd = env.NODE_ENV === "production";
-
-  // If no SMTP configured, print OTP to console for seamless dev/testing (never in production logs)
-  if (!env.EMAIL_USER || !env.EMAIL_PASS) {
-    if (isProd) {
-      throw new ApiError(503, "Dịch vụ email chưa được cấu hình");
+): Promise<void> => {
+  if (!env.RESEND_API_KEY) {
+    if (env.NODE_ENV === "development" && env.OTP_PREVIEW) {
+      console.log(`[Local OTP] ${purpose}: ${otp}`);
+      return;
     }
-    console.log("=================================================");
-    console.log(`[EMAIL SERVICE] 📧 ${purpose.toUpperCase()} OTP FOR ${email}`);
-    console.log(`[EMAIL SERVICE] 🔑 OTP CODE: ${otp}`);
-    console.log(`[EMAIL SERVICE] ⏳ EXPIRES IN: 15 minutes`);
-    console.log("=================================================");
-    return { success: true, simulated: true };
+    throw new ApiError(503, "Dịch vụ email chưa được cấu hình");
   }
 
   const html = `
@@ -144,27 +79,40 @@ export const sendOtpEmail = async (
           </div>
         </div>
         <div class="footer">
-          © ${new Date().getFullYear()} HomeStay. Mọi thắc mắc vui lòng liên hệ hotline 1900 6868 hoặc gửi email về hotro@homestay.vn.
+          © ${new Date().getFullYear()} CathomeStay · cathomestay.studio
         </div>
       </div>
     </body>
     </html>
   `;
 
+  const subject = `[CathomeStay] ${OTP_TEXT[purpose].subject}`;
+  const text = `${subject}: ${otp}. Mã có hiệu lực trong 15 phút. Không chia sẻ mã với bất kỳ ai.`;
+  let status: number | undefined;
   try {
-    const message: SendMailOptions = {
-      from: env.EMAIL_FROM,
-      to: email,
-      subject: `[CathomeStay] ${OTP_TEXT[purpose].subject}: ${otp}`,
-      html,
-    };
-    await withSmtp((transport) => transport.sendMail(message));
-    return { success: true };
-  } catch (err) {
-    console.error("[EMAIL SERVICE] SMTP failure", mailError(err));
-    if (isProd) throw new ApiError(503, "Không gửi được email, vui lòng thử lại sau");
-    // Dev only: print OTP so the flow can be tested without SMTP
-    console.log(`[EMAIL SERVICE FALLBACK] 🔑 OTP for ${email}: ${otp}`);
-    return { success: true, simulated: true };
+    const response = await fetch(RESEND_ENDPOINT, {
+      method: "POST",
+      redirect: "error",
+      signal: AbortSignal.timeout(DELIVERY_TIMEOUT_MS),
+      headers: {
+        Authorization: `Bearer ${env.RESEND_API_KEY}`,
+        "Content-Type": "application/json",
+        "User-Agent": "CathomeStay/1.0",
+      },
+      body: JSON.stringify({ from: env.RESEND_FROM, to: [email], subject, html, text }),
+    });
+    status = response.status;
+    const result = await response.json() as { id?: unknown } | null;
+    if (response.ok && typeof result?.id === "string" && result.id.trim()) return;
+  } catch (error) {
+    // Resend may have accepted a timed-out request. Do not resubmit it automatically.
+    if (error instanceof Error && error.name === "TimeoutError") {
+      console.error("[Resend] Delivery request timed out");
+      throw new ApiError(503, "Dịch vụ email phản hồi chậm. Vui lòng thử lại sau.");
+    }
   }
+
+  // Provider errors may include the address or message contents.
+  console.error("[Resend] Delivery failed", status ?? "network error");
+  throw new ApiError(503, "Không gửi được email, vui lòng thử lại sau");
 };

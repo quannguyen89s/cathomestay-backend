@@ -22,7 +22,7 @@ const MAX_OTP_ATTEMPTS = 5;
 type OtpField = "emailVerification" | "passwordReset";
 
 async function issueOtp(user: IUser, field: OtpField) {
-  // Do not replace a usable code or pending credentials when SMTP fails.
+  // Keep a usable code and pending credentials intact if the provider rejects delivery.
   await user.validate();
   const code = crypto.randomInt(100000, 1000000).toString();
   await sendOtpEmail(user.email, code, user.name, field === "emailVerification" ? "verify" : "reset");

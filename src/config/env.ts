@@ -24,12 +24,9 @@ export const env = {
 
   GOOGLE_CLIENT_ID: process.env.GOOGLE_CLIENT_ID ?? "",
 
-  EMAIL_HOST: process.env.EMAIL_HOST ?? "smtp.gmail.com",
-  EMAIL_PORT: Number(process.env.EMAIL_PORT ?? 587),
-  EMAIL_SECURE: process.env.EMAIL_SECURE === "true",
-  EMAIL_USER: process.env.EMAIL_USER ?? "",
-  EMAIL_PASS: process.env.EMAIL_PASS ?? "",
-  EMAIL_FROM: process.env.EMAIL_FROM ?? "HomeStay Support <no-reply@homestay.vn>",
+  RESEND_API_KEY: process.env.RESEND_API_KEY?.trim() ?? "",
+  RESEND_FROM: process.env.RESEND_FROM?.trim() || "CathomeStay <no-reply@cathomestay.studio>",
+  OTP_PREVIEW: process.env.OTP_PREVIEW === "true",
 
   /** Number of reverse-proxy hops in front of the app (nginx/Cloudflare). 0 = exposed directly. */
   TRUST_PROXY: Number(process.env.TRUST_PROXY ?? 1),

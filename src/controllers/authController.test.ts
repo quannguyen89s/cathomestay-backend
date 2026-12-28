@@ -4,52 +4,74 @@ import { randomUUID } from "node:crypto";
 import { once } from "node:events";
 import express from "express";
 import mongoose from "mongoose";
-import nodemailer from "nodemailer";
 import { OAuth2Client } from "google-auth-library";
 
-// Isolated test process. Never read a real SMTP account or application database.
+// Use a placeholder credential and intercept all delivery attempts.
 Object.assign(process.env, {
   NODE_ENV: "production", JWT_SECRET: randomUUID(), GOOGLE_CLIENT_ID: "test",
-  EMAIL_USER: "test", EMAIL_PASS: "test", EMAIL_HOST: "smtp.gmail.com",
-  EMAIL_PORT: "587", EMAIL_SECURE: "false",
+  RESEND_API_KEY: "test-key", RESEND_FROM: "Test <no-reply@example.invalid>",
 });
 
-test("deployment check reports only a status and does not send email", async (t) => {
-  const { verifySmtp } = await import("../utils/emailService.js");
-  let failure = "";
-  t.mock.method(nodemailer, "createTransport", () => ({
-    async verify() {
-      if (failure) throw Object.assign(new Error("private SMTP response"), { code: failure });
-      return true;
-    },
-  }));
-  assert.equal(await verifySmtp(), "OK");
-  failure = "EAUTH";
-  assert.equal(await verifySmtp(), "EAUTH");
-  failure = "unexpected response";
-  assert.equal(await verifySmtp(), "FAILED");
-});
-
-test("Gmail retries only a pre-delivery timeout, using the same message over TLS", async (t) => {
+test("both OTP emails use Resend with one recipient and a bounded wait", async (t) => {
   const { sendOtpEmail } = await import("../utils/emailService.js");
-  const ports: number[] = [];
-  let failure = "CONNECT_TIMEOUT";
-  t.mock.method(nodemailer, "createTransport", (options: { port: number; secure: boolean; connectionTimeout: number }) => {
-    assert.ok(options.connectionTimeout <= 6000);
-    assert.equal(options.secure, options.port === 465);
-    ports.push(options.port);
-    return {
-      async sendMail() {
-        if (options.port === 587) throw Object.assign(new Error(), { code: "ETIMEDOUT", timeoutType: failure });
-      },
-    };
+  const sent: Array<{subject: string; html: string; text: string}> = [];
+  t.mock.method(globalThis, "fetch", async (url: string, init: RequestInit) => {
+    assert.equal(url, "https://api.resend.com/emails");
+    assert.equal(init.method, "POST");
+    assert.equal(init.redirect, "error");
+    assert.ok(init.signal instanceof AbortSignal);
+    const headers = new Headers(init.headers);
+    assert.equal(headers.get("authorization"), "Bearer test-key");
+    assert.equal(headers.get("content-type"), "application/json");
+    const body = JSON.parse(String(init.body));
+    assert.equal(body.from, process.env.RESEND_FROM);
+    assert.deepEqual(body.to, ["qa@example.invalid"]);
+    sent.push(body);
+    return Response.json({ id: randomUUID() });
   });
-  const send = () => sendOtpEmail("qa@example.invalid", "123456", "Test", "verify");
-  await send();
-  assert.deepEqual(ports, [587, 465]);
-  failure = "SOCKET_TIMEOUT";
-  await assert.rejects(send, { statusCode: 503 });
-  assert.deepEqual(ports, [587, 465, 587]);
+  await sendOtpEmail("qa@example.invalid", "123456", "<Test>", "verify");
+  await sendOtpEmail("qa@example.invalid", "654321", "Test", "reset");
+  assert.equal(sent.length, 2);
+  assert.match(sent[0].html, /&lt;Test&gt;/);
+  assert.match(sent[0].html, /123456/);
+  assert.match(sent[1].text, /654321/);
+  assert.notEqual(sent[0].subject, sent[1].subject);
+  assert.doesNotMatch(sent[0].subject, /123456/);
+});
+
+test("provider failures, timeout and missing IDs never count as delivery", async (t) => {
+  const { sendOtpEmail } = await import("../utils/emailService.js");
+  const failed = [
+    () => Response.json({ message: "private response" }, { status: 403 }),
+    () => Response.json({ message: "quota" }, { status: 429 }),
+    () => Response.json({}),
+    () => new Response("unavailable", { status: 502 }),
+    () => { throw new DOMException("timeout", "TimeoutError"); },
+  ];
+  const log = t.mock.method(console, "error", () => {});
+  let calls = 0;
+  t.mock.method(globalThis, "fetch", async () => failed[calls++]());
+  for (const _ of failed) {
+    await assert.rejects(sendOtpEmail("qa@example.invalid", "123456", "Test", "verify"), { statusCode: 503 });
+  }
+  assert.equal(calls, failed.length);
+  assert.doesNotMatch(JSON.stringify(log.mock.calls.map(c => c.arguments)), /123456|qa@|test-key|private response/);
+});
+
+test("missing API key blocks production delivery without logging the code", async (t) => {
+  const { env } = await import("../config/env.js");
+  const { sendOtpEmail } = await import("../utils/emailService.js");
+  const key = env.RESEND_API_KEY;
+  const request = t.mock.method(globalThis, "fetch", async () => Response.json({}));
+  const log = t.mock.method(console, "log", () => {});
+  try {
+    Object.assign(env, { RESEND_API_KEY: "" });
+    await assert.rejects(sendOtpEmail("qa@example.invalid", "123456", "Test", "verify"), { statusCode: 503 });
+    assert.equal(request.mock.callCount(), 0);
+    assert.equal(log.mock.callCount(), 0);
+  } finally {
+    Object.assign(env, { RESEND_API_KEY: key });
+  }
 });
 
 // Set RUN_AUTH_DB_TESTS=1 with MongoDB on localhost to exercise real Mongoose writes.
@@ -77,13 +99,16 @@ test("registration and OTP lifecycle", { skip: process.env.RUN_AUTH_DB_TESTS !==
   const base = "http://127.0.0.1:" + address.port + "/auth/";
   let fail = false;
   let latest = "";
-  t.mock.method(nodemailer, "createTransport", () => ({
-    async sendMail({ subject }: { subject: string }) {
-      if (fail) throw new Error("SMTP unavailable");
-      latest = subject.slice(-6);
-      assert.match(latest, /^\d{6}$/);
-    },
-  }));
+  const localFetch = globalThis.fetch;
+  t.mock.method(globalThis, "fetch", async (url: string, init: RequestInit) => {
+    if (url.startsWith(base)) return localFetch(url, init);
+    assert.equal(url, "https://api.resend.com/emails");
+    if (fail) return Response.json({ message: "delivery error" }, { status: 503 });
+    const body = JSON.parse(String(init.body));
+    latest = body.text.match(/\b\d{6}\b/)?.[0] ?? "";
+    assert.match(latest, /^\d{6}$/);
+    return Response.json({ id: randomUUID() });
+  });
   const account = { name: "Test", email: "qa@example.invalid", password: "sample-password" };
   async function post(route: string, body: object, status: number) {
     const res = await fetch(base + route, {

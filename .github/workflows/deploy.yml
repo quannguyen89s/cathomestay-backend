@@ -3,6 +3,7 @@ name: Deploy Backend to VPS
 on:
   push:
     branches: [main]
+  workflow_dispatch:
 
 env:
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
@@ -11,6 +12,7 @@ env:
 jobs:
   build-and-test:
     name: Build & Verify TypeScript
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     steps:
       - name: Checkout code
@@ -76,13 +78,14 @@ jobs:
         env:
           GHCR_USER: ${{ github.actor }}
           GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RESEND_API_KEY: ${{ secrets.RESEND_API_KEY }}
         with:
           host: ${{ secrets.VPS_HOST }}
           username: ${{ secrets.VPS_USER }}
           key: ${{ secrets.VPS_SSH_KEY }}
           port: ${{ secrets.VPS_PORT || 22 }}
           command_timeout: 5m
-          envs: GHCR_USER,GHCR_TOKEN
+          envs: GHCR_USER,GHCR_TOKEN,RESEND_API_KEY
           script: |
             set -e
             # Keep the source checkout in sync (holds .env and serves as an emergency build context)
@@ -93,8 +96,28 @@ jobs:
             trap 'docker logout ghcr.io >/dev/null 2>&1' EXIT
             echo "$GHCR_TOKEN" | docker login ghcr.io -u "$GHCR_USER" --password-stdin
             docker compose pull backend
+            # Keep existing VPS settings intact when no repository secret is configured.
+            if [ -n "${RESEND_API_KEY:-}" ]; then
+              case "$RESEND_API_KEY" in
+                *[!a-zA-Z0-9_-]*) echo "Invalid Resend key format"; exit 1 ;;
+                re_?*) ;;
+                *) echo "Invalid Resend key prefix"; exit 1 ;;
+              esac
+              config=/var/www/cathomestay-backend/.env
+              test -f "$config"
+              tmp=$(mktemp "$config.XXXXXX")
+              awk '!/^[[:space:]]*RESEND_API_KEY[[:space:]]*=/ {print}' "$config" > "$tmp"
+              printf 'RESEND_API_KEY=%s\n' "$RESEND_API_KEY" >> "$tmp"
+              mv "$tmp" "$config"
+              unset RESEND_API_KEY
+            fi
             docker compose up -d --no-deps backend
-            # Check from the actual container without sending mail or blocking the deployment.
-            docker compose exec -T backend node --input-type=module -e 'import { verifySmtp } from "./dist/utils/emailService.js"; console.log("SMTP check:", await verifySmtp())' || echo "SMTP check unavailable"
+            # Check HTTPS reachability separately from key presence. Never send mail here.
+            docker compose exec -T backend node --input-type=module -e '
+              import { env } from "./dist/config/env.js";
+              console.log("Resend key:", env.RESEND_API_KEY ? "PRESENT" : "MISSING");
+              const r = await fetch("https://api.resend.com", { redirect: "manual", signal: AbortSignal.timeout(8000) });
+              console.log("Resend HTTPS:", r.status);
+            ' || echo "Resend HTTPS check unavailable"
             docker image prune -f
             echo "✅ Deploy Backend hoàn tất!"
