@@ -94,5 +94,7 @@ jobs:
             echo "$GHCR_TOKEN" | docker login ghcr.io -u "$GHCR_USER" --password-stdin
             docker compose pull backend
             docker compose up -d --no-deps backend
+            # Check from the actual container without sending mail or blocking the deployment.
+            docker compose exec -T backend node --input-type=module -e 'import { verifySmtp } from "./dist/utils/emailService.js"; console.log("SMTP check:", await verifySmtp())' || echo "SMTP check unavailable"
             docker image prune -f
             echo "✅ Deploy Backend hoàn tất!"

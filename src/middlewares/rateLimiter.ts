@@ -30,13 +30,11 @@ export const authLimiter = rateLimit({
   },
 });
 
-/**
- * Very strict limiter for password reset & OTP requests to prevent spamming and brute-force
- * 5 attempts per 15 minutes per IP
- */
-export const otpLimiter = rateLimit({
+// Keep independent IP budgets for each action. The controller also allows
+// only five failed attempts per issued code, regardless of IP.
+export const createOtpLimiter = (limit = 5) => rateLimit({
   windowMs: 15 * 60 * 1000,
-  limit: 5,
+  limit,
   standardHeaders: "draft-7",
   legacyHeaders: false,
   message: {

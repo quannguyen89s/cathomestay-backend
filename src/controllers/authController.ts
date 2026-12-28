@@ -19,39 +19,32 @@ const generateToken = (id: string, role: string): string => {
 const OTP_TTL_MS = 15 * 60 * 1000;
 const MAX_OTP_ATTEMPTS = 5;
 
-/** Puts a fresh 6-digit OTP on the user (caller saves). */
-const issueOtp = (user: IUser): string => {
-  const otp = crypto.randomInt(100000, 1000000).toString();
-  user.resetPasswordOtp = otp;
-  user.resetPasswordExpires = new Date(Date.now() + OTP_TTL_MS);
-  user.resetPasswordAttempts = 0;
-  return otp;
+type OtpField = "emailVerification" | "passwordReset";
+
+async function issueOtp(user: IUser, field: OtpField) {
+  // Do not replace a usable code or pending credentials when SMTP fails.
+  await user.validate();
+  const code = crypto.randomInt(100000, 1000000).toString();
+  await sendOtpEmail(user.email, code, user.name, field === "emailVerification" ? "verify" : "reset");
+  user[field] = { code, expires: new Date(Date.now() + OTP_TTL_MS), attempts: 0 };
+  await user.save();
+}
+
+const clearOtps = (user: IUser) => {
+  user.emailVerification = undefined;
+  user.passwordReset = undefined;
 };
 
-const clearOtp = (user: IUser) => {
-  user.resetPasswordOtp = undefined;
-  user.resetPasswordExpires = undefined;
-  user.resetPasswordAttempts = 0;
-};
-
-/**
- * Checks an OTP against the user (needs the +resetPassword* fields selected).
- * Returns an error message, or null when correct. Counts failed attempts and burns the code after 5.
- */
-const checkOtp = async (user: IUser, otp: unknown): Promise<string | null> => {
-  if (!user.resetPasswordExpires || user.resetPasswordExpires.getTime() < Date.now()) {
+const checkOtp = async (user: IUser, field: OtpField, otp: unknown): Promise<string | null> => {
+  const pending = user[field];
+  if (!pending || pending.expires.getTime() <= Date.now()) {
     return "Mã xác thực đã hết hạn (chỉ có hiệu lực trong 15 phút). Vui lòng yêu cầu mã mới.";
   }
-  const attempts = user.resetPasswordAttempts || 0;
-  if (attempts >= MAX_OTP_ATTEMPTS) {
-    clearOtp(user);
+  if (pending.code !== String(otp).trim()) {
+    const remaining = MAX_OTP_ATTEMPTS - ++pending.attempts;
+    if (remaining <= 0) user[field] = undefined;
     await user.save();
-    return "Bạn đã nhập sai mã xác thực quá 5 lần. Mã đã bị hủy vì lý do an toàn, vui lòng yêu cầu mã mới.";
-  }
-  if (!user.resetPasswordOtp || user.resetPasswordOtp !== String(otp).trim()) {
-    user.resetPasswordAttempts = attempts + 1;
-    await user.save();
-    const remaining = Math.max(0, MAX_OTP_ATTEMPTS - (attempts + 1));
+    if (remaining <= 0) return "Bạn đã nhập sai mã xác thực 5 lần. Vui lòng yêu cầu mã mới.";
     return `Mã xác thực không chính xác. Bạn còn ${remaining} lần thử.`;
   }
   return null;
@@ -70,9 +63,7 @@ const normalizeEmail = (email: unknown) => String(email).toLowerCase().trim();
 
 /** Emails a verification OTP and answers with code EMAIL_NOT_VERIFIED so the client shows the OTP step. */
 const sendVerificationRequired = async (res: Response, user: IUser, status = 403): Promise<void> => {
-  const otp = issueOtp(user);
-  await user.save();
-  await sendOtpEmail(user.email, otp, user.name, "verify");
+  await issueOtp(user, "emailVerification");
   res.status(status).json({
     success: status < 400, // register: 201 created; login: 403 blocked
     code: "EMAIL_NOT_VERIFIED",
@@ -205,7 +196,7 @@ export const googleLogin = async (req: Request, res: Response): Promise<void> =>
     const googleId = payload.sub;
 
     // Find existing user by email
-    let user = await User.findOne({ email });
+    let user = await User.findOne({ email }).select("+password +emailVerification +passwordReset");
 
     if (user) {
       let changed = false;
@@ -218,6 +209,9 @@ export const googleLogin = async (req: Request, res: Response): Promise<void> =>
         // otherwise whoever made it could still log in with it.
         user.isEmailVerified = true;
         user.password = undefined;
+        user.name = name;
+        user.phone = "";
+        clearOtps(user);
         changed = true;
       }
       if (!user.avatar && picture) {
@@ -361,9 +355,7 @@ export const forgotPassword = async (req: Request, res: Response): Promise<void>
       return;
     }
 
-    const otp = issueOtp(user);
-    await user.save();
-    await sendOtpEmail(user.email, otp, user.name, "reset");
+    await issueOtp(user, "passwordReset");
 
     res.json({ success: true, message: genericMessage });
   } catch (error: unknown) {
@@ -394,7 +386,7 @@ export const resetPassword = async (req: Request, res: Response): Promise<void> 
     }
 
     const user = await User.findOne({ email: String(email).toLowerCase().trim() }).select(
-      "+password +resetPasswordOtp +resetPasswordExpires +resetPasswordAttempts"
+      "+password +passwordReset +emailVerification"
     );
 
     if (!user) {
@@ -402,7 +394,7 @@ export const resetPassword = async (req: Request, res: Response): Promise<void> 
       return;
     }
 
-    const otpError = await checkOtp(user, otp);
+    const otpError = await checkOtp(user, "passwordReset", otp);
     if (otpError) {
       res.status(400).json({ success: false, message: otpError });
       return;
@@ -411,7 +403,7 @@ export const resetPassword = async (req: Request, res: Response): Promise<void> 
     // Set new password (pre-save hook will hash it)
     user.password = newPassword;
     user.isEmailVerified = true; // the OTP proved they own the mailbox
-    clearOtp(user);
+    clearOtps(user);
     await user.save();
 
     res.json({
@@ -434,7 +426,7 @@ export const verifyEmail = async (req: Request, res: Response): Promise<void> =>
     }
 
     const user = await User.findOne({ email: normalizeEmail(email) }).select(
-      "+password +resetPasswordOtp +resetPasswordExpires +resetPasswordAttempts"
+      "+password +emailVerification +passwordReset"
     );
     // The password must match the pending sign-up (see register)
     if (!user || user.isEmailVerified || !(await user.comparePassword(String(password)))) {
@@ -442,14 +434,14 @@ export const verifyEmail = async (req: Request, res: Response): Promise<void> =>
       return;
     }
 
-    const otpError = await checkOtp(user, otp);
+    const otpError = await checkOtp(user, "emailVerification", otp);
     if (otpError) {
       res.status(400).json({ success: false, message: otpError });
       return;
     }
 
     user.isEmailVerified = true;
-    clearOtp(user);
+    clearOtps(user);
     await user.save();
 
     res.json({

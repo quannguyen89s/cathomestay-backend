@@ -23,6 +23,10 @@ export const handleError = (res: Response, error: unknown): void => {
     sendError(res, error.message, error.statusCode);
     return;
   }
+  if (error instanceof mongoose.Error.VersionError) {
+    sendError(res, "Thông tin đã thay đổi. Vui lòng thử lại với thông tin mới nhất.", 409);
+    return;
+  }
   if (error instanceof mongoose.Error.ValidationError) {
     sendError(res, Object.values(error.errors).map((e) => e.message).join(", "), 400);
     return;

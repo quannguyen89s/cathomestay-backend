@@ -1,6 +1,18 @@
 import mongoose, { Document, Schema } from "mongoose";
 import bcrypt from "bcryptjs";
 
+interface Otp {
+  code: string;
+  expires: Date;
+  attempts: number;
+}
+
+const OtpSchema = new Schema<Otp>({
+  code: { type: String, required: true },
+  expires: { type: Date, required: true },
+  attempts: { type: Number, default: 0 },
+}, { _id: false });
+
 export interface IUser extends Document {
   name: string;
   email: string;
@@ -10,6 +22,8 @@ export interface IUser extends Document {
   phone?: string;
   googleId?: string;
   isEmailVerified: boolean;
+  emailVerification?: Otp;
+  passwordReset?: Otp;
   resetPasswordOtp?: string;
   resetPasswordExpires?: Date;
   resetPasswordAttempts?: number;
@@ -66,26 +80,21 @@ const UserSchema = new Schema<IUser>(
       type: Boolean,
       default: true,
     },
-    // OTP fields are shared by password reset and email verification (one active code per user)
-    resetPasswordOtp: {
-      type: String,
-      select: false,
-    },
-    resetPasswordExpires: {
-      type: Date,
-      select: false,
-    },
-    resetPasswordAttempts: {
-      type: Number,
-      default: 0,
-      select: false,
-    },
+    emailVerification: { type: OtpSchema, select: false },
+    passwordReset: { type: OtpSchema, select: false },
+    // Keep legacy OTP fields out of API responses until the next save removes them.
+    resetPasswordOtp: { type: String, select: false },
+    resetPasswordExpires: { type: Date, select: false },
+    resetPasswordAttempts: { type: Number, select: false },
   },
-  { timestamps: true }
+  { timestamps: true, optimisticConcurrency: true }
 );
 
 // Hash password before saving
 UserSchema.pre<IUser>("save", async function () {
+  if (!this.isNew) {
+    this.set({ resetPasswordOtp: undefined, resetPasswordExpires: undefined, resetPasswordAttempts: undefined });
+  }
   if (!this.password || !this.isModified("password")) return;
   const salt = await bcrypt.genSalt(10);
   this.password = await bcrypt.hash(this.password, salt);
