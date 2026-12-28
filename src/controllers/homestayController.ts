@@ -3,7 +3,7 @@ import Homestay from "../models/Homestay.js";
 import type { IPricingTier } from "../models/Homestay.js";
 import Booking from "../models/Booking.js";
 import { AuthRequest } from "../middlewares/auth.js";
-import { isObjectId } from "../services/bookingService.js";
+import { isObjectId, OCCUPYING_STATUSES } from "../services/bookingService.js";
 import { uploadImage, deleteImage, getPublicIdFromUrl } from "../utils/cloudinary.js";
 import { validatePricingRules, sortTiers } from "../utils/pricingUtils.js";
 import fs from "fs";
@@ -33,10 +33,12 @@ export const getHomestays = async (req: Request, res: Response): Promise<void> =
     if (typeof city === "string" && city.trim()) {
       query.city = { $regex: escapeRegex(city.slice(0, 100)), $options: "i" };
     }
-    if (minPrice || maxPrice) {
-      query.price = {};
-      if (minPrice) (query.price as Record<string, number>).$gte = Number(minPrice);
-      if (maxPrice) (query.price as Record<string, number>).$lte = Number(maxPrice);
+    const budget: { $gte?: number; $lte?: number } = {};
+    if (minPrice) budget.$gte = Number(minPrice);
+    if (maxPrice) budget.$lte = Number(maxPrice);
+    if (!Object.values(budget).every(Number.isFinite)) {
+      res.status(400).json({ success: false, message: "Mức giá không hợp lệ" });
+      return;
     }
     if (guests) {
       query.maxGuests = { $gte: Number(guests) };
@@ -48,21 +50,41 @@ export const getHomestays = async (req: Request, res: Response): Promise<void> =
 
     let sortObj: Record<string, 1 | -1> = { createdAt: -1 };
     if (sortBy === "price_asc") {
-      sortObj = { price: 1, createdAt: -1 };
+      sortObj = { startingPrice: 1, createdAt: -1 };
     } else if (sortBy === "price_desc") {
-      sortObj = { price: -1, createdAt: -1 };
+      sortObj = { startingPrice: -1, createdAt: -1 };
     } else if (sortBy === "rating") {
       sortObj = { rating: -1, createdAt: -1 };
     }
 
-    const [homestays, total] = await Promise.all([
-      Homestay.find(query)
-        .populate("createdBy", "name")
-        .sort(sortObj)
-        .skip(skip)
-        .limit(limitNum),
-      Homestay.countDocuments(query),
+    // Match the price advertised on room cards before filtering, sorting and paging.
+    const activePrices = {
+      $map: {
+        input: { $filter: {
+          input: { $ifNull: ["$pricing", []] },
+          as: "rule",
+          cond: { $ne: ["$$rule.isActive", false] },
+        } },
+        as: "rule",
+        in: "$$rule.price",
+      },
+    };
+    const [result] = await Homestay.aggregate([
+      { $match: query },
+      { $set: { startingPrice: { $ifNull: [{ $min: activePrices }, "$price"] } } },
+      ...(Object.keys(budget).length ? [{ $match: { startingPrice: budget } }] : []),
+      { $facet: {
+        rows: [
+          { $sort: { ...sortObj, _id: -1 } },
+          { $skip: skip },
+          { $limit: limitNum },
+          { $unset: "startingPrice" },
+        ],
+        count: [{ $count: "total" }],
+      } },
     ]);
+    const total = result.count[0]?.total ?? 0;
+    const homestays = await Homestay.populate(result.rows, { path: "createdBy", select: "name" });
 
     res.json({
       success: true,
@@ -324,11 +346,11 @@ export const getBookedSlots = async (req: Request, res: Response): Promise<void>
 
     // Treat date as Vietnam local time (UTC+7) to match what the user sees on their calendar
     const startOfDay = new Date(`${date}T00:00:00+07:00`);
-    const endOfDay = new Date(`${date}T23:59:59+07:00`);
+    const endOfDay = new Date(+startOfDay + 24 * 60 * 60 * 1000);
 
     const bookings = await Booking.find({
       homestayId: req.params.id,
-      status: { $in: ["pending", "confirmed"] },
+      status: { $in: OCCUPYING_STATUSES },
       checkIn: { $lt: endOfDay },
       checkOut: { $gt: startOfDay },
     }).select("checkIn checkOut");

@@ -28,7 +28,7 @@ export const buildBookingDbQuery = (
   const q: Record<string, unknown> = { homestayId };
 
   if (opts.status && typeof opts.status === "string") {
-    q.status = opts.status;
+    q.status = opts.status === "confirmed" ? { $in: ["confirmed", null] } : opts.status;
   }
 
   if (opts.from || opts.to) {
@@ -62,8 +62,8 @@ export const filterBookingRows = (
   if (opts.customerName || opts.phone) {
     result = result.filter((b) => {
       const userObj = b.userId as { name?: string; phone?: string } | null;
-      const cName = (b.customerInfo?.name ?? userObj?.name ?? "").toLowerCase();
-      const cPhone = (b.customerInfo?.phone ?? userObj?.phone ?? "").toLowerCase();
+      const cName = (b.customerInfo?.name || userObj?.name || "").toLowerCase();
+      const cPhone = (b.customerInfo?.phone || userObj?.phone || "").toLowerCase();
 
       const matchName = opts.customerName
         ? cName.includes(opts.customerName.toLowerCase())

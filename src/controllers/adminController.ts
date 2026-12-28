@@ -6,6 +6,7 @@ import Booking from "../models/Booking.js";
 import { AuthRequest } from "../middlewares/auth.js";
 import { createNotificationHelper } from "./notificationController.js";
 import {
+  OCCUPYING_STATUSES,
   isObjectId,
   parseBookingInput,
   computeBookingPrice,
@@ -52,9 +53,9 @@ export const getStats = async (
         Booking.aggregate([
           {
             $group: {
-              _id: "$status",
+              _id: { $ifNull: ["$status", "confirmed"] },
               count: { $sum: 1 },
-              revenue: { $sum: "$totalPrice" },
+              revenue: { $sum: { $ifNull: ["$finalPrice", "$totalPrice"] } },
             },
           },
         ]),
@@ -175,7 +176,7 @@ export const getAllBookings = async (
         res.status(400).json({ success: false, message: "Trạng thái không hợp lệ" });
         return;
       }
-      filter.status = status;
+      filter.status = status === "confirmed" ? { $in: ["confirmed", null] } : status;
     }
 
     if (search?.trim()) {
@@ -220,6 +221,49 @@ export const getAllBookings = async (
   }
 };
 
+async function notifyStatusChange(booking: {
+  _id: unknown;
+  userId: { _id: mongoose.Types.ObjectId } | null;
+  homestayId: { title?: string } | null;
+  status: string;
+}, previousStatus: string) {
+  const { status } = booking;
+  if (status === (previousStatus ?? "confirmed")) return;
+  // Trigger notification if linked to a user
+  const targetUserId = booking.userId?._id;
+  if (targetUserId) {
+    const homestayTitle = booking.homestayId?.title || "homestay";
+    if (status === "confirmed") {
+      await createNotificationHelper({
+        userId: targetUserId,
+        title: "Đơn đặt phòng đã được xác nhận!",
+        message: `Đơn đặt phòng của bạn tại "${homestayTitle}" đã được Quản trị viên duyệt xác nhận.`,
+        type: "booking_confirmed",
+        link: "/dashboard",
+        metadata: { bookingId: booking._id },
+      });
+    } else if (status === "cancelled") {
+      await createNotificationHelper({
+        userId: targetUserId,
+        title: "Đơn đặt phòng đã bị hủy",
+        message: `Đơn đặt phòng của bạn tại "${homestayTitle}" đã bị hủy bởi Quản trị viên.`,
+        type: "booking_cancelled",
+        link: "/dashboard",
+        metadata: { bookingId: booking._id },
+      });
+    } else if (status === "completed") {
+      await createNotificationHelper({
+        userId: targetUserId,
+        title: "Kỳ nghỉ hoàn thành",
+        message: `Kỳ nghỉ tại "${homestayTitle}" đã hoàn thành. Cảm ơn bạn đã đồng hành cùng Cathomestay!`,
+        type: "booking_completed",
+        link: "/dashboard",
+        metadata: { bookingId: booking._id },
+      });
+    }
+  }
+}
+
 // @desc   Update booking status (admin)
 // @route  PUT /api/admin/bookings/:id/status
 export const updateBookingStatus = async (
@@ -233,12 +277,13 @@ export const updateBookingStatus = async (
       return;
     }
 
-    if (status === "pending" || status === "confirmed") {
-      // Re-activating a cancelled booking must not overlap another booking
-      const current = await Booking.findById(req.params.id).select("homestayId checkIn checkOut");
-      if (current) {
-        await assertNoConflict(current.homestayId, current.checkIn, current.checkOut, current._id);
-      }
+    const current = await Booking.findById(req.params.id).select("homestayId checkIn checkOut status");
+    if (!current) {
+      res.status(404).json({ success: false, message: "Không tìm thấy đặt phòng" });
+      return;
+    }
+    if (OCCUPYING_STATUSES.includes(status)) {
+      await assertNoConflict(current.homestayId, current.checkIn, current.checkOut, current._id);
     }
 
     const booking = await Booking.findByIdAndUpdate(
@@ -254,39 +299,7 @@ export const updateBookingStatus = async (
       return;
     }
 
-    // Trigger notification if linked to a user
-    const targetUserId = booking.userId?._id;
-    if (targetUserId) {
-      const homestayTitle = booking.homestayId?.title || "homestay";
-      if (status === "confirmed") {
-        await createNotificationHelper({
-          userId: targetUserId,
-          title: "Đơn đặt phòng đã được xác nhận!",
-          message: `Đơn đặt phòng của bạn tại "${homestayTitle}" đã được Quản trị viên duyệt xác nhận.`,
-          type: "booking_confirmed",
-          link: "/dashboard",
-          metadata: { bookingId: booking._id },
-        });
-      } else if (status === "cancelled") {
-        await createNotificationHelper({
-          userId: targetUserId,
-          title: "Đơn đặt phòng đã bị hủy",
-          message: `Đơn đặt phòng của bạn tại "${homestayTitle}" đã bị hủy bởi Quản trị viên.`,
-          type: "booking_cancelled",
-          link: "/dashboard",
-          metadata: { bookingId: booking._id },
-        });
-      } else if (status === "completed") {
-        await createNotificationHelper({
-          userId: targetUserId,
-          title: "Kỳ nghỉ hoàn thành",
-          message: `Kỳ nghỉ tại "${homestayTitle}" đã hoàn thành. Cảm ơn bạn đã đồng hành cùng Cathomestay!`,
-          type: "booking_completed",
-          link: "/dashboard",
-          metadata: { bookingId: booking._id },
-        });
-      }
-    }
+    await notifyStatusChange(booking, current.status);
 
     res.json({ success: true, message: "Cập nhật trạng thái thành công", booking });
   } catch (error: unknown) {
@@ -385,7 +398,7 @@ export const updateBooking = async (
     const effectiveStatus = status ?? booking.status;
     if (
       (checkIn || checkOut || status) &&
-      ["pending", "confirmed"].includes(effectiveStatus)
+      OCCUPYING_STATUSES.includes(effectiveStatus)
     ) {
       await assertNoConflict(booking.homestayId, checkInDate, checkOutDate, booking._id);
     }
@@ -413,27 +426,19 @@ export const updateBooking = async (
       }
     }
 
-    // Re-price whenever dates, guests, or an explicit override are present.
-    // The frontend sends finalPrice equal to the combo-selected price, so an
-    // override is honoured and the backend never auto-switches the combo.
-    if (checkIn != null || checkOut != null || guests != null || fp !== undefined) {
-      if (homestay) {
-        const { hours, extraGuestFee, originalPrice, basePrice } = computeBookingPrice(
-          homestay,
-          checkInDate,
-          checkOutDate,
-          guestCount,
-        );
-        const finalPrice = fp ?? originalPrice;
-        patch.hours         = hours;
-        patch.originalPrice = fp !== undefined ? Math.max(0, fp - extraGuestFee) : basePrice;
-        patch.extraGuestFee = extraGuestFee;
-        patch.finalPrice    = finalPrice;
-        patch.totalPrice    = finalPrice;
-      } else if (fp !== undefined) {
-        patch.finalPrice = fp;
-        patch.totalPrice = fp;
-      }
+    // Preserve the agreed price and historical breakdown on non-pricing edits.
+    const stayChanged = +checkInDate !== +booking.checkIn ||
+      +checkOutDate !== +booking.checkOut || guestCount !== booking.guests;
+    if (stayChanged && homestay) {
+      const { hours, extraGuestFee, basePrice, autoPrice } = computeBookingPrice(
+        homestay, checkInDate, checkOutDate, guestCount,
+      );
+      patch.hours = hours;
+      patch.originalPrice = basePrice;
+      patch.extraGuestFee = extraGuestFee;
+      patch.finalPrice = patch.totalPrice = fp ?? autoPrice;
+    } else if (fp !== undefined) {
+      patch.finalPrice = patch.totalPrice = fp;
     }
 
     const updated = await Booking.findByIdAndUpdate(
@@ -441,10 +446,15 @@ export const updateBooking = async (
       { $set: patch },
       { new: true },
     )
-      .populate("userId",    "name email phone")
-      .populate("homestayId", "title location city images price pricing maxGuests")
+      .populate<{ userId: { _id: mongoose.Types.ObjectId } | null }>("userId", "name email phone")
+      .populate<{ homestayId: { title?: string } | null }>("homestayId", "title location city images price pricing maxGuests")
       .populate("createdBy", "name email");
 
+    if (!updated) {
+      res.status(404).json({ success: false, message: "Không tìm thấy đặt phòng" });
+      return;
+    }
+    if (status) await notifyStatusChange(updated, booking.status);
     res.json({ success: true, message: "Cập nhật đặt phòng thành công", booking: updated });
   } catch (error: unknown) {
     handleError(res, error);
@@ -561,14 +571,14 @@ export const createAdminBooking = async (
     );
     const fp = parsePriceOverride(overridePrice);
 
-    const { hours, extraGuestFee, originalPrice } = computeBookingPrice(
+    const { hours, basePrice, extraGuestFee, autoPrice } = computeBookingPrice(
       homestay,
       checkInDate,
       checkOutDate,
       guestCount,
     );
     // Admin may override the final price
-    const finalPrice = fp ?? originalPrice;
+    const finalPrice = fp ?? autoPrice;
 
     const booking = await createBookingWithoutOverlap({
       // Fallback to admin's own id when booking for a walk-in guest
@@ -578,7 +588,7 @@ export const createAdminBooking = async (
       checkOut: checkOutDate,
       hours,
       guests: guestCount,
-      originalPrice,
+      originalPrice: basePrice,
       extraGuestFee,
       finalPrice,
       totalPrice: finalPrice,
@@ -626,18 +636,32 @@ export const getHomestayBookings = async (
     // Fast path: no in-memory-only filters → sort + paginate in MongoDB
     if (!needsInMemoryFilter(opts)) {
       const { pageNum, limitNum } = parsePaging(opts.page, opts.limit);
-      const [bookings, total] = await Promise.all([
+      const [bookings, [summary]] = await Promise.all([
         Booking.find(dbQuery)
           .populate("userId", "name phone email role")
           .populate("createdBy", "name email role")
           .sort(dbSort(opts.sortBy, opts.order))
           .skip((pageNum - 1) * limitNum)
           .limit(limitNum),
-        Booking.countDocuments(dbQuery),
+        // Aggregation does not cast string IDs like find() does.
+        Booking.aggregate<{ total: number; totalRevenue: number }>([
+          { $match: { ...dbQuery, homestayId: new mongoose.Types.ObjectId(homestayId) } },
+          { $group: {
+            _id: null,
+            total: { $sum: 1 },
+            totalRevenue: { $sum: { $cond: [
+              { $in: [{ $ifNull: ["$status", "confirmed"] }, ["confirmed", "completed"]] },
+              { $ifNull: ["$finalPrice", "$totalPrice"] },
+              0,
+            ] } },
+          } },
+        ]),
       ]);
+      const { total = 0, totalRevenue = 0 } = summary ?? {};
       res.json({
         success: true,
         bookings,
+        totalRevenue,
         pagination: { page: pageNum, limit: limitNum, total, pages: Math.ceil(total / limitNum) },
       });
       return;
@@ -669,6 +693,10 @@ export const getHomestayBookings = async (
     res.json({
       success: true,
       bookings: paged,
+      totalRevenue: filtered.reduce((sum, b) =>
+        !b.status || b.status === "confirmed" || b.status === "completed"
+          ? sum + (b.finalPrice ?? b.totalPrice ?? 0)
+          : sum, 0),
       pagination: {
         page: pageNum,
         limit: limitNum,
@@ -721,37 +749,10 @@ export const getHomestayCalendarBookings = async (
 
     const filter: Record<string, unknown> = {
       homestayId,
-      // Status filter — include legacy docs missing the status field
-      $or: [
-        { status: { $in: ["confirmed", "pending"] } },
-        { status: { $exists: false } },
-        { status: null },
-      ],
+      status: { $in: OCCUPYING_STATUSES },
     };
-
-    // Optional overlap window — booking overlaps [from, to] iff
-    //   checkIn < to AND checkOut > from
-    if (from || to) {
-      const overlap: Record<string, unknown>[] = [];
-      if (to) {
-        const toDate = new Date(to);
-        if (!isNaN(toDate.getTime())) {
-          overlap.push({ checkIn: { $lt: toDate } });
-        }
-      }
-      if (from) {
-        const fromDate = new Date(from);
-        if (!isNaN(fromDate.getTime())) {
-          overlap.push({ checkOut: { $gt: fromDate } });
-        }
-      }
-      if (overlap.length > 0) {
-        // Combine with the existing $or by AND-ing them under $and
-        const existingStatusOr = filter.$or;
-        delete filter.$or;
-        filter.$and = [{ $or: existingStatusOr }, ...overlap];
-      }
-    }
+    if (to && Number.isFinite(Date.parse(to))) filter.checkIn = { $lt: new Date(to) };
+    if (from && Number.isFinite(Date.parse(from))) filter.checkOut = { $gt: new Date(from) };
 
     const bookings = await Booking.find(filter)
       .populate("userId", "name phone email")

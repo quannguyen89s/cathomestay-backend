@@ -16,8 +16,8 @@ const homestay = { pricing: rules, price: 500_000 };
 const at = (iso: string) => new Date(`${iso}+07:00`);
 
 test("hourly combos", () => {
-  assert.equal(computeBookingPrice(homestay, at("2026-12-01T10:00:00"), at("2026-12-01T12:00:00"), 2).originalPrice, 150_000);
-  assert.equal(computeBookingPrice(homestay, at("2026-12-01T10:00:00"), at("2026-12-01T13:00:00"), 2).originalPrice, 250_000);
+  assert.equal(computeBookingPrice(homestay, at("2026-12-01T10:00:00"), at("2026-12-01T12:00:00"), 2).autoPrice, 150_000);
+  assert.equal(computeBookingPrice(homestay, at("2026-12-01T10:00:00"), at("2026-12-01T13:00:00"), 2).autoPrice, 250_000);
 });
 
 test("overnight uses Vietnam wall-clock hour regardless of server timezone", () => {
@@ -29,8 +29,9 @@ test("overnight uses Vietnam wall-clock hour regardless of server timezone", () 
 
 test("extra guest fee beyond 2 guests", () => {
   const r = computeBookingPrice(homestay, at("2026-12-01T10:00:00"), at("2026-12-01T12:00:00"), 4);
+  assert.equal(r.basePrice, 150_000);
   assert.equal(r.extraGuestFee, 160_000);
-  assert.equal(r.originalPrice, 310_000);
+  assert.equal(r.autoPrice, 310_000);
 });
 
 test("parseBookingInput rejects bad input", () => {

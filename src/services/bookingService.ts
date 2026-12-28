@@ -4,7 +4,8 @@ import type { IHomestay } from "../models/Homestay.js";
 import { ApiError } from "../utils/ApiError.js";
 import { calcHours, calculatePriceWithRules, calcExtraGuestFee } from "../utils/pricingUtils.js";
 
-const OCCUPYING_STATUSES = ["pending", "confirmed"];
+// MongoDB matches both missing and explicit null status on legacy reservations.
+export const OCCUPYING_STATUSES = ["pending", "confirmed", null];
 
 export const isObjectId = (id: unknown): id is string =>
   typeof id === "string" && mongoose.isValidObjectId(id) && /^[a-f\d]{24}$/i.test(id);
@@ -40,7 +41,7 @@ export const computeBookingPrice = (
   checkIn: Date,
   checkOut: Date,
   guests: number,
-): { hours: number; basePrice: number; extraGuestFee: number; originalPrice: number } => {
+): { hours: number; basePrice: number; extraGuestFee: number; autoPrice: number } => {
   const hours = calcHours(checkIn, checkOut);
   let basePrice: number;
   if (homestay.pricing && homestay.pricing.length > 0) {
@@ -50,7 +51,7 @@ export const computeBookingPrice = (
     basePrice = (Math.ceil(hours / 24) || 1) * homestay.price;
   }
   const extraGuestFee = calcExtraGuestFee(guests);
-  return { hours, basePrice, extraGuestFee, originalPrice: basePrice + extraGuestFee };
+  return { hours, basePrice, extraGuestFee, autoPrice: basePrice + extraGuestFee };
 };
 
 /** Validate an admin price override. Returns undefined when no override was sent. */

@@ -1,5 +1,5 @@
 import { Response } from "express";
-import Booking from "../models/Booking.js";
+import Booking, { type IBooking } from "../models/Booking.js";
 import Homestay from "../models/Homestay.js";
 import { AuthRequest } from "../middlewares/auth.js";
 import {
@@ -10,6 +10,13 @@ import {
 } from "../services/bookingService.js";
 import { createNotificationHelper } from "./notificationController.js";
 import { handleError } from "../utils/response.js";
+
+// Serialize first because the model transform supplies defaults for missing fields.
+const customerBooking = (booking: IBooking) => {
+  const data = booking.toJSON();
+  delete data.adminNote;
+  return data;
+};
 
 // @desc   Create booking
 // @route  POST /api/bookings
@@ -50,7 +57,7 @@ export const createBooking = async (req: AuthRequest, res: Response): Promise<vo
       return;
     }
 
-    const { hours, extraGuestFee, originalPrice } = computeBookingPrice(
+    const { hours, basePrice, extraGuestFee, autoPrice } = computeBookingPrice(
       homestay,
       checkInDate,
       checkOutDate,
@@ -64,10 +71,10 @@ export const createBooking = async (req: AuthRequest, res: Response): Promise<vo
       checkOut: checkOutDate,
       hours,
       guests: guestCount,
-      originalPrice,
+      originalPrice: basePrice,
       extraGuestFee,
-      finalPrice: originalPrice,
-      totalPrice: originalPrice,
+      finalPrice: autoPrice,
+      totalPrice: autoPrice,
       note: typeof note === "string" ? note.slice(0, 1000) : "",
     });
 
@@ -89,7 +96,7 @@ export const createBooking = async (req: AuthRequest, res: Response): Promise<vo
     res.status(201).json({
       success: true,
       message: "Đặt phòng thành công",
-      booking: populated,
+      booking: customerBooking(populated),
     });
   } catch (error: unknown) {
     handleError(res, error);
@@ -104,7 +111,7 @@ export const getMyBookings = async (req: AuthRequest, res: Response): Promise<vo
       .populate("homestayId", "title location images price city")
       .sort({ createdAt: -1 });
 
-    res.json({ success: true, bookings });
+    res.json({ success: true, bookings: bookings.map(customerBooking) });
   } catch (error: unknown) {
     handleError(res, error);
   }
@@ -152,7 +159,7 @@ export const cancelBooking = async (req: AuthRequest, res: Response): Promise<vo
       metadata: { bookingId: booking._id },
     });
 
-    res.json({ success: true, message: "Hủy đặt phòng thành công", booking });
+    res.json({ success: true, message: "Hủy đặt phòng thành công", booking: customerBooking(booking) });
   } catch (error: unknown) {
     handleError(res, error);
   }
@@ -183,7 +190,7 @@ export const getBooking = async (req: AuthRequest, res: Response): Promise<void>
       return;
     }
 
-    res.json({ success: true, booking });
+    res.json({ success: true, booking: req.user?.role === "admin" ? booking : customerBooking(booking) });
   } catch (error: unknown) {
     handleError(res, error);
   }
