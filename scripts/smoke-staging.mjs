@@ -2,10 +2,10 @@ import assert from "node:assert/strict";
 
 // Never send test passwords or write bookings until the staging API identifies itself.
 const base = process.env.STAGING_API_URL ?? "http://127.0.0.1:5019/api";
-if (base !== "http://127.0.0.1:5019/api" && base !== "https://cathomestay-api-staging-q89.onrender.com/api") {
+if (base !== "http://127.0.0.1:5019/api" && base !== "https://cathomestay-api-staging-q89-74e3.onrender.com/api") {
   throw new Error("Unknown staging API");
 }
-const origin = base.startsWith("http:") ? "http://127.0.0.1:4179" : "https://cathomestay-web-staging-q89.onrender.com";
+const origin = base.startsWith("http:") ? "http://127.0.0.1:4179" : "https://cathomestay-web-staging-q89-74e3.onrender.com";
 async function request(path, status, { method = "GET", token, body } = {}) {
   const res = await fetch(base + path, {
     method, redirect: "error", signal: AbortSignal.timeout(15000),

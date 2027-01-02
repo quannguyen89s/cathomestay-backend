@@ -13,7 +13,7 @@ services:
       - key: NODE_VERSION
         value: "22.22.0"
       - key: STAGING_WEB_ORIGIN
-        value: https://cathomestay-web-staging-q89.onrender.com
+        value: https://cathomestay-web-staging-q89-74e3.onrender.com
       - key: STAGING_MONGODB_URI
         sync: false
       - key: STAGING_JWT_SECRET
@@ -35,7 +35,7 @@ services:
       - key: NODE_VERSION
         value: "22.22.0"
       - key: STAGING_API_URL
-        value: https://cathomestay-api-staging-q89.onrender.com/api
+        value: https://cathomestay-api-staging-q89-74e3.onrender.com/api
     headers:
       - path: /*
         name: X-Robots-Tag
