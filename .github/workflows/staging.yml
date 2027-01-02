@@ -1,0 +1,40 @@
+name: Verify staging API
+on:
+  push:
+    branches: [staging]
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    services:
+      mongo:
+        image: mongo:8.0
+        ports:
+          - 27189:27017
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: npm run build
+      - run: npm test
+        env:
+          RUN_AUTH_DB_TESTS: "1"
+          RUN_BOOKING_DB_TESTS: "1"
+          TEST_MONGO_PORT: "27189"
+      - name: Verify staging isolation and booking flow
+        run: |
+          export STAGING_MONGODB_URI=mongodb://127.0.0.1:27189/bookingroom_staging
+          export STAGING_WEB_ORIGIN=http://127.0.0.1:4179
+          export STAGING_JWT_SECRET="$(openssl rand -hex 32)"
+          export STAGING_ADMIN_PASSWORD="$(openssl rand -hex 32)"
+          export STAGING_GUEST_PASSWORD="$(openssl rand -hex 32)"
+          node dist/staging.js &
+          pid=$!
+          trap 'kill "$pid" || true' EXIT
+          curl --fail --retry 8 --retry-delay 1 --retry-connrefused http://127.0.0.1:5019/api/ready
+          node scripts/smoke-staging.mjs

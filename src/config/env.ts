@@ -9,6 +9,7 @@
 process.env.TZ = "Asia/Ho_Chi_Minh";
 
 export const env = {
+  STAGING: process.env.APP_ENV === "staging",
   NODE_ENV: process.env.NODE_ENV ?? "development",
   PORT: Number(process.env.PORT ?? 5000),
   MONGODB_URI:

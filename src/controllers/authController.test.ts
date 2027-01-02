@@ -79,7 +79,8 @@ test("registration and OTP lifecycle", { skip: process.env.RUN_AUTH_DB_TESTS !==
   const { default: auth } = await import("../routes/auth.js");
   const { default: User } = await import("../models/User.js");
   const database = "test_registration_" + randomUUID().replaceAll("-", "");
-  await mongoose.connect("mongodb://127.0.0.1:27017/" + database, { serverSelectionTimeoutMS: 4000 });
+  const port = process.env.TEST_MONGO_PORT === "27189" ? 27189 : 27017;
+  await mongoose.connect("mongodb://127.0.0.1:" + port + "/" + database, { serverSelectionTimeoutMS: 4000 });
   t.after(async () => {
     try {
       if (mongoose.connection.name === database) await mongoose.connection.dropDatabase();

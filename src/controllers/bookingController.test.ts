@@ -7,7 +7,8 @@ import mongoose from "mongoose";
 // Opt in with RUN_BOOKING_DB_TESTS=1. Never connect to the configured application database.
 test("booking lifecycle", { skip: process.env.RUN_BOOKING_DB_TESTS !== "1" }, async (t) => {
   const database = "test_booking_" + randomUUID().replaceAll("-", "");
-  const uri = "mongodb://127.0.0.1:27017/" + database;
+  const port = process.env.TEST_MONGO_PORT === "27189" ? 27189 : 27017;
+  const uri = "mongodb://127.0.0.1:" + port + "/" + database;
   const password = randomUUID();
   Object.assign(process.env, { MONGODB_URI: uri, JWT_SECRET: randomUUID(), TRUST_PROXY: "0" });
   const { default: app } = await import("../app.js");

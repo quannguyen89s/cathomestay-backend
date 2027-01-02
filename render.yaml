@@ -1,0 +1,49 @@
+services:
+  - type: web
+    name: cathomestay-api-staging-q89
+    runtime: node
+    branch: staging
+    plan: free
+    region: singapore
+    autoDeployTrigger: checksPass
+    buildCommand: npm ci --include=dev && npm run build
+    startCommand: node dist/staging.js
+    healthCheckPath: /api/ready
+    envVars:
+      - key: NODE_VERSION
+        value: "22.22.0"
+      - key: STAGING_WEB_ORIGIN
+        value: https://cathomestay-web-staging-q89.onrender.com
+      - key: STAGING_MONGODB_URI
+        sync: false
+      - key: STAGING_JWT_SECRET
+        generateValue: true
+      - key: STAGING_ADMIN_PASSWORD
+        generateValue: true
+      - key: STAGING_GUEST_PASSWORD
+        generateValue: true
+
+  - type: web
+    name: cathomestay-web-staging-q89
+    repo: https://github.com/quannguyen89s/cathomestay-frontend
+    branch: staging
+    runtime: static
+    autoDeployTrigger: checksPass
+    buildCommand: npm ci --include=dev && npm run build:staging
+    staticPublishPath: ./dist
+    envVars:
+      - key: NODE_VERSION
+        value: "22.22.0"
+      - key: STAGING_API_URL
+        value: https://cathomestay-api-staging-q89.onrender.com/api
+    headers:
+      - path: /*
+        name: X-Robots-Tag
+        value: noindex, nofollow
+      - path: /*
+        name: X-Frame-Options
+        value: DENY
+    routes:
+      - type: rewrite
+        source: /*
+        destination: /index.html

@@ -1,4 +1,5 @@
 import express from "express";
+import mongoose from "mongoose";
 import cors from "cors";
 import helmet from "helmet";
 import mongoSanitize from "express-mongo-sanitize";
@@ -28,6 +29,19 @@ if (!fs.existsSync(uploadsDir)) {
 }
 
 const app = express();
+
+if (env.STAGING) {
+  app.get("/api/ready", async (_req, res) => {
+    const db = mongoose.connection.db;
+    try {
+      if (!db || mongoose.connection.readyState !== 1) throw new Error("Disconnected");
+      await db.command({ ping: 1 }, { timeoutMS: 2500 });
+      res.json({ success: true, environment: "staging" });
+    } catch {
+      res.status(503).json({ success: false, environment: "staging" });
+    }
+  });
+}
 
 // ── Security Headers & Protections ────────────────────────────────────────────
 app.disable("x-powered-by");
